@@ -1,0 +1,24 @@
+[project]
+name = "kau-ai"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "psycopg[binary]>=3.2,<4",
+    "pytest>=8,<10",
+    "pyyaml>=6,<7",
+    "ruff>=0.11,<1",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: isolated pgvector database required"]
+addopts = "--strict-markers"
+
+[tool.ruff.lint]
+extend-select = ["I"]
