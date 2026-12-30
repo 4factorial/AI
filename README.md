@@ -27,6 +27,10 @@ LOCAL_EMBEDDINGS=true uv run --locked --group local uvicorn app.main:app --host 
 
 `.env.example`을 참고한다. `EMBEDDING_DEVICE`는 auto, mps, cuda, cpu 중 하나를 선택한다. 기본 설치에서는 로컬 모델 의존성을 제외한다.
 
+## 데이터베이스
+
+[PostgreSQL 및 pgvector 설정](docs/database.md)을 참고한다. DATABASE_URL을 생략하면 DB 없이 실행할 수 있다. 연결 상태는 인증 후 GET /v1/health/database에서 확인한다.
+
 ## 테스트
 
 ```sh
