@@ -31,6 +31,16 @@ LOCAL_EMBEDDINGS=true uv run --locked --group local uvicorn app.main:app --host 
 
 [PostgreSQL 및 pgvector 설정](docs/database.md)을 참고한다. DATABASE_URL을 생략하면 DB 없이 실행할 수 있다. 연결 상태는 인증 후 GET /v1/health/database에서 확인한다.
 
+## 자동 임베딩 Worker
+
+[Worker 실행 문서](docs/worker.md)를 참고한다. DATABASE_URL을 설정하고 아래 명령으로 먼저 대상 수를 확인한다.
+
+```sh
+uv run --locked python -m app.worker --dry-run
+```
+
+실제 저장은 LOCAL_EMBEDDINGS=true와 로컬 모델 캐시가 필요하다. --interval을 지정하면 주기적으로 변경분을 처리한다.
+
 ## 테스트
 
 ```sh
