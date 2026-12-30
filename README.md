@@ -1,1 +1,58 @@
-# AI
+# KAU 공지 챗봇 AI
+
+[BE](https://github.com/4factorial/BE)의 `RagClient`와 연결할 검색·추론 코드와 평가 도구를 관리한다. [crawler](https://github.com/4factorial/crawler)는 공지와 첨부파일을 수집한다. 현재는 협업 설정과 테스트 환경만 포함한다.
+
+## 로컬 실행
+
+Python 3.12와 uv를 사용한다.
+
+```sh
+uv sync --locked
+uv run ruff check .
+uv run pytest
+```
+
+테스트 DB가 없으면 pgvector 테스트만 건너뛴다. CI는 push와 PR마다 PostgreSQL 16과 pgvector를 실행해 합성 1,024차원 벡터의 코사인 거리 순서를 확인한다. 실제 모델, GPU, 운영 DB는 필요 없다.
+
+로컬에서 DB 테스트까지 실행하려면 아래 명령으로 일회용 컨테이너를 만든다. DB가 준비된 뒤 테스트한다.
+
+```sh
+docker run --rm -d --name kau-ai-test -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_USER=ai_test -e POSTGRES_PASSWORD=ai_test -e POSTGRES_DB=ai_test \
+  pgvector/pgvector:pg16
+docker exec kau-ai-test pg_isready -U ai_test -d ai_test
+TEST_DATABASE_URL=postgresql://ai_test:ai_test@127.0.0.1:55432/ai_test uv run pytest
+docker stop kau-ai-test
+```
+
+## 브랜치와 커밋
+
+| 브랜치 | 용도 |
+| --- | --- |
+| `main` | 배포용. `develop`에서 PR로만 합친다 |
+| `develop` | 배포 전 통합. 작업 브랜치에서 PR로만 합친다 |
+| `유형/작업명` | 작업 브랜치 |
+
+- 작업 브랜치는 `develop`에서 만들고, 이름은 `유형/작업명`으로 짓는다. 작업명은 영어 소문자와 하이픈으로 쓴다.
+
+| 유형 | 용도 | 예 |
+| --- | --- | --- |
+| `feat/` | 기능 추가 | `feat/hybrid-search` |
+| `fix/` | 버그 수정 | `fix/deadline-boundary` |
+| `refactor/` | 동작 변화 없는 구조 변경 | `refactor/rag-pipeline` |
+| `test/` | 테스트 | `test/vector-search` |
+| `docs/` | 문서 | `docs/readme` |
+| `chore/` | 설정·의존성 | `chore/project-setup` |
+
+- PR은 merge commit으로 합친다. rebase, squash, force push는 하지 않는다.
+- PR 전에 `ruff check`와 `pytest`를 통과시킨다.
+- 커밋 메시지는 `타입: 한국어 요약` 한 줄로 쓴다. 타입은 `feat`, `fix`, `refactor`, `test`, `chore`다.
+
+예를 들어 `feat: 공지 벡터 검색 구현`처럼 쓴다. 문서 작업은 `docs/` 브랜치에서 진행하고 커밋은 BE의 다섯 타입 중 작업 성격에 맞게 고른다.
+
+## 이슈와 PR
+
+- 기능 요청, 오류 및 오답 신고, AI 성능 실험 중 맞는 양식을 선택한다.
+- PR 제목도 커밋 형식으로 작성한다. [PR 양식](.github/pull_request_template.md)에 작업 내용, 확인 방법, 참고 사항을 적는다.
+- 모델이나 검색 방식을 바꾸면 같은 데이터셋과 환경에서 전후 결과를 비교한다. 재현에 필요한 버전과 집계 수치를 남긴다.
+- 평가 정답은 추론과 분리한다. 공개 이슈, 커밋, PR, CI 로그에 원문, 개인정보, 비밀값, 모델 가중치, 평가 문항과 정답을 올리지 않는다.

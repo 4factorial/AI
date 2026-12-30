@@ -1,0 +1,28 @@
+name: 기능 요청
+description: 추가할 동작과 완료 조건을 정리합니다.
+title: "feat: "
+body:
+  - type: markdown
+    attributes:
+      value: 공개 이슈입니다. 개인정보, 접속 정보, 원문, 평가 문항과 정답은 제외해 주세요.
+  - type: textarea
+    id: goal
+    attributes:
+      label: 목표
+      description: 사용자가 겪는 문제와 필요한 동작
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 구현 범위
+      description: 변경할 모듈과 BE 연동 영향
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 완료 조건
+      description: 테스트로 확인할 입력과 기대 결과
+    validations:
+      required: true
