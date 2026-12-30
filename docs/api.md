@@ -7,11 +7,12 @@ BE가 이미 호출하는 경로는 임베딩뿐이다. 답변과 공지 분석 
 | 내부 경로 | BE 메서드 | 현재 동작 |
 | --- | --- | --- |
 | GET /health | 없음 | 프로세스가 동작하면 200. 모델 준비 여부는 검사하지 않는다. |
+| GET /v1/health/database | 내부 상태 확인 | Bearer 인증 후 DB와 pgvector 조회 가능 여부 확인. 미설정 또는 장애 시 503 |
 | POST /v1/embeddings | embed | 로컬 모델 활성화 시 벡터 반환 |
 | POST /v1/answer | answer | RagService 연결 전 503 |
 | POST /v1/analyze | analyze | RagService 연결 전 503 |
 
-세 POST 요청은 JSON 본문과 `Authorization: Bearer <AI_API_KEY>` 헤더를 사용한다. 내부망 또는 HTTPS로 연결한다. 앱 로그에는 경로, 상태 코드, 처리 시간과 오류 종류만 남긴다. URL에 키나 질문을 넣지 않는다.
+세 POST 요청은 JSON 본문을 사용한다. `/v1` 경로는 `Authorization: Bearer <AI_API_KEY>` 헤더를 사용한다. 내부망 또는 HTTPS로 연결한다. 앱 로그에는 경로, 상태 코드, 처리 시간과 오류 종류만 남긴다. URL에 키나 질문을 넣지 않는다.
 
 ## 임베딩
 

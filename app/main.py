@@ -1,4 +1,5 @@
 import logging
+from contextlib import asynccontextmanager
 from secrets import compare_digest
 from time import perf_counter
 from typing import Annotated
@@ -7,9 +8,11 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg import Error
 from pydantic import ValidationError
 
 from app.config import Settings
+from app.db.pool import Database
 from app.providers import Encoder, LocalEncoder, RagService
 from app.schemas import (
     AnswerRequest,
@@ -34,7 +37,18 @@ def create_app(
     settings = settings or Settings()
     if encoder is None and settings.local_embeddings:
         encoder = LocalEncoder(settings)
-    api = FastAPI(title="KAU internal AI", version="0.1.0")
+
+    @asynccontextmanager
+    async def lifespan(api: FastAPI):
+        if settings.database_url is None:
+            yield
+            return
+        database = Database(settings)
+        async with database.pool:
+            api.state.database = database
+            yield
+
+    api = FastAPI(title="KAU internal AI", version="0.1.0", lifespan=lifespan)
 
     @api.middleware("http")
     async def log_request(request: Request, call_next):
@@ -79,6 +93,18 @@ def create_app(
         return {"status": "ok"}
 
     router = APIRouter(prefix="/v1", dependencies=[Depends(authorize)])
+
+    @router.get("/health/database")
+    async def database_health(request: Request):
+        database = getattr(request.app.state, "database", None)
+        if database is None:
+            raise HTTPException(503, "database_not_configured")
+        try:
+            async with database.repository() as repo:
+                await repo.check()
+        except Error:
+            raise HTTPException(503, "database_unavailable") from None
+        return {"status": "ok"}
 
     @router.post("/answer")
     async def answer(payload: AnswerRequest) -> RagResult:
