@@ -2,14 +2,23 @@
 name = "kau-ai"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "fastapi>=0.115,<1",
+    "pydantic-settings>=2.7,<3",
+    "uvicorn>=0.34,<1",
+]
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28,<1",
     "psycopg[binary]>=3.2,<4",
     "pytest>=8,<10",
     "pyyaml>=6,<7",
     "ruff>=0.11,<1",
+]
+local = [
+    "sentence-transformers>=5.2,<6",
+    "transformers>=4.55,<5",
 ]
 
 [tool.uv]
@@ -17,6 +26,7 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = ["integration: isolated pgvector database required"]
 addopts = "--strict-markers"
 

@@ -1,0 +1,116 @@
+import logging
+from secrets import compare_digest
+from time import perf_counter
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError, ResponseValidationError
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import ValidationError
+
+from app.config import Settings
+from app.providers import Encoder, LocalEncoder, RagService
+from app.schemas import (
+    AnswerRequest,
+    EmbeddingItem,
+    EmbeddingRequest,
+    EmbeddingResponse,
+    NoticeAnalysis,
+    NoticeText,
+    RagResult,
+)
+
+logger = logging.getLogger("uvicorn.error")
+bearer = HTTPBearer(auto_error=False)
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    rag: RagService | None = None,
+    encoder: Encoder | None = None,
+) -> FastAPI:
+    settings = settings or Settings()
+    if encoder is None and settings.local_embeddings:
+        encoder = LocalEncoder(settings)
+    api = FastAPI(title="KAU internal AI", version="0.1.0")
+
+    @api.middleware("http")
+    async def log_request(request: Request, call_next):
+        started = perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception as exc:  # noqa: BLE001 - redact all provider errors
+            # Provider errors may include document text, headers or a DSN.
+            logger.error("AI backend failure type=%s", type(exc).__name__)
+            response = JSONResponse({"detail": "backend_unavailable"}, status_code=503)
+        route = request.scope.get("route")
+        logger.info(
+            "route=%s status=%d elapsed_ms=%.1f",
+            getattr(route, "path", "unknown"),
+            response.status_code,
+            (perf_counter() - started) * 1000,
+        )
+        return response
+
+    @api.exception_handler(RequestValidationError)
+    async def invalid_input(request: Request, exc: RequestValidationError):
+        return JSONResponse({"detail": "invalid_request"}, status_code=422)
+
+    @api.exception_handler(ResponseValidationError)
+    async def invalid_output(request: Request, exc: ResponseValidationError):
+        return JSONResponse({"detail": "invalid_backend_response"}, status_code=502)
+
+    def authorize(
+        token: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    ):
+        if settings.ai_api_key is None:
+            raise HTTPException(503, "service_not_configured")
+        if token is None or not compare_digest(
+            token.credentials.encode(), settings.ai_api_key.get_secret_value().encode()
+        ):
+            raise HTTPException(
+                401, "unauthorized", headers={"WWW-Authenticate": "Bearer"}
+            )
+
+    @api.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    router = APIRouter(prefix="/v1", dependencies=[Depends(authorize)])
+
+    @router.post("/answer")
+    async def answer(payload: AnswerRequest) -> RagResult:
+        if rag is None:
+            raise HTTPException(503, "rag_not_configured")
+        return await rag.answer(payload.question, payload.today)
+
+    @router.post("/analyze")
+    async def analyze(payload: NoticeText) -> NoticeAnalysis:
+        if rag is None:
+            raise HTTPException(503, "rag_not_configured")
+        return await rag.analyze(payload)
+
+    @router.post("/embeddings")
+    def embeddings(payload: EmbeddingRequest) -> EmbeddingResponse:
+        if payload.model != settings.embedding_model:
+            raise HTTPException(400, "unsupported_model")
+        if encoder is None:
+            raise HTTPException(503, "encoder_not_configured")
+        vectors = encoder.encode(payload.input)
+        if len(vectors) != len(payload.input):
+            raise HTTPException(502, "invalid_embedding_count")
+        try:
+            data = [EmbeddingItem(index=i, embedding=v) for i, v in enumerate(vectors)]
+        except ValidationError:
+            raise HTTPException(502, "invalid_embedding") from None
+        if any(not any(item.embedding) for item in data):
+            raise HTTPException(502, "invalid_embedding")
+        return EmbeddingResponse(model=payload.model, data=data)
+
+    api.include_router(router)
+    return api
+
+
+app = create_app()
