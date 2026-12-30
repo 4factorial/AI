@@ -1,10 +1,33 @@
 # KAU 공지 챗봇 AI
 
-[BE](https://github.com/4factorial/BE)의 `RagClient`와 연결할 검색·추론 코드와 평가 도구를 관리한다. [crawler](https://github.com/4factorial/crawler)는 공지와 첨부파일을 수집한다. 현재는 협업 설정과 테스트 환경만 포함한다.
+[BE](https://github.com/4factorial/BE)의 `RagClient`와 연결할 검색·추론 코드와 평가 도구를 관리한다. [crawler](https://github.com/4factorial/crawler)는 공지와 첨부파일을 수집한다.
 
-## 로컬 실행
+[AI API 명세](docs/api.md)에서 요청 예시와 BE 환경변수를 확인할 수 있다. 현재 Qwen3 임베딩은 선택적으로 실행할 수 있다. 실제 답변 생성과 공지 분석은 후속 작업이다.
 
-Python 3.12와 uv를 사용한다.
+## AI 서버 실행
+
+Python 3.12와 uv를 사용한다. 아래 명령은 현재 터미널에서만 쓸 키를 생성한다. BE와 연결할 때는 두 서비스에 동일한 키를 설정한다.
+
+```sh
+export AI_API_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+uv run --locked uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-access-log
+```
+
+다른 터미널에서 `curl http://127.0.0.1:8001/health`로 상태를 확인한다. API 문서는 `http://127.0.0.1:8001/docs`에서 볼 수 있다. 키가 없으면 내부 POST 요청에 503을 반환한다.
+
+### 로컬 Qwen3 임베딩
+
+기본 서버를 중지하고 키를 설정한 터미널에서 실행한다. 모델을 이미 캐시했다면 다운로드 명령은 생략한다. 첫 요청 때 모델을 메모리에 올리고 이후 요청에서 재사용한다.
+
+```sh
+uv sync --locked --group local
+uv run --locked --group local hf download Qwen/Qwen3-Embedding-0.6B
+LOCAL_EMBEDDINGS=true uv run --locked --group local uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-access-log
+```
+
+`.env.example`을 참고한다. `EMBEDDING_DEVICE`는 auto, mps, cuda, cpu 중 하나를 선택한다. 기본 설치에서는 로컬 모델 의존성을 제외한다.
+
+## 테스트
 
 ```sh
 uv sync --locked

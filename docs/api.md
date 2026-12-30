@@ -1,0 +1,63 @@
+# BE와 AI 서버 연동
+
+[BE RagClient](https://github.com/4factorial/BE/blob/b396739f9e2bf78a36d92d6a5ff9d279a5172d9b/app/services/rag_client.py)의 함수 서명을 기준으로 작성했다.
+외부 심사용 `POST /api/chat`은 BE가 제공한다. AI는 내부 요청을 받는다.
+BE가 이미 호출하는 경로는 임베딩뿐이다. 답변과 공지 분석 경로는 이번 PR의 제안이다.
+
+| 내부 경로 | BE 메서드 | 현재 동작 |
+| --- | --- | --- |
+| GET /health | 없음 | 프로세스가 동작하면 200. 모델 준비 여부는 검사하지 않는다. |
+| POST /v1/embeddings | embed | 로컬 모델 활성화 시 벡터 반환 |
+| POST /v1/answer | answer | RagService 연결 전 503 |
+| POST /v1/analyze | analyze | RagService 연결 전 503 |
+
+세 POST 요청은 JSON 본문과 `Authorization: Bearer <AI_API_KEY>` 헤더를 사용한다. 내부망 또는 HTTPS로 연결한다. 앱 로그에는 경로, 상태 코드, 처리 시간과 오류 종류만 남긴다. URL에 키나 질문을 넣지 않는다.
+
+## 임베딩
+
+BE에 `EMBEDDING_BASE_URL=http://127.0.0.1:8001/v1`(같은 머신 기준), `EMBEDDING_API_KEY`에 AI 서버의 키, `EMBEDDING_MODEL`에 동일한 모델명을 설정한다. BE가 경로 뒤에 `/embeddings`를 붙인다.
+
+```json
+{"model":"Qwen/Qwen3-Embedding-0.6B","input":["장학금 모집 안내","도서관 운영 안내"]}
+```
+
+응답에는 `object="list"`, `model`, `data`가 있다. 각 항목에 `object="embedding"`, 0부터 시작하는 `index`, 1,024개 실수 배열 `embedding`을 담는다. 빈 입력 배열은 BE에서 처리한다. 요청당 1~64개, 각 문자열은 양 끝 공백 제거 후 1~8,192자다. 서버는 질문과 문서를 구분하지 않으며 별도 검색 지시문을 붙이지 않는다. 모델은 앞 512토큰까지 처리한다. 서로 다른 모델로 만든 벡터는 같은 차원이어도 분리해서 저장한다.
+
+## 답변
+
+```json
+{"question":"장학금 신청은 언제까지야?","today":"2026-12-30"}
+```
+
+```json
+{"answer":"12월 31일 오후 1시까지 신청할 수 있습니다.","notice_ids":[17]}
+```
+
+질문은 양 끝 공백 제거 후 1~1,000자다. BE가 한국 시간 기준 날짜를 보낸다. 당일 시각 비교를 위한 입력은 아직 정하지 않았다. `notice_ids`에는 BE의 `public.notice_analyses.id`를 넣는다. BE가 원문 URL 조회와 시간 측정을 담당한다. 근거가 없으면 빈 배열을 반환한다. 위 응답은 가상 사례다.
+
+## 공지 분석
+
+```json
+{"title":"가상 장학금 모집","body":"12월 31일 13시 마감","posted_date":"2026-12-29","attachment_text":null}
+```
+
+```json
+{
+  "category":"장학",
+  "application_start_at":null,
+  "application_start_has_time":false,
+  "application_end_at":"2026-12-31T13:00:00+09:00",
+  "application_end_has_time":true,
+  "target":null,
+  "application_method":null
+}
+```
+
+첨부 텍스트는 생략할 수 있다. 확인하지 못한 값은 null로 둔다. 날짜가 있으면 시간대가 포함된 ISO 8601로 전달하고 원문에 시각이 명시됐을 때만 해당 시간 플래그를 true로 둔다.
+
+## 오류와 구현 교체
+
+- 400은 설정과 다른 모델명, 401은 인증 실패, 422는 요청 형식 오류다.
+- 502는 벡터 개수·차원·값 또는 응답 형식 오류다. 503은 설정 누락, 미연결 기능, 모델 실행 실패를 뜻한다.
+- BE는 실패 응답을 정상 결과로 해석하지 않도록 `raise_for_status()`를 호출한다. 현재 BE의 답변 실패 시 대체 검색 경로를 유지한다.
+- `app.providers`의 `RagService`와 `Encoder`를 구현해 `create_app(rag=..., encoder=...)`으로 주입한다. CI에서는 합성 입력과 테스트용 구현을 사용한다.
