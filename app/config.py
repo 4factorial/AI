@@ -13,3 +13,8 @@ class Settings(BaseSettings):
     embedding_model: str = Field(default="Qwen/Qwen3-Embedding-0.6B", min_length=1)
     embedding_device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
     local_embeddings: bool = False
+
+    database_url: SecretStr | None = Field(default=None, min_length=1)
+    database_pool_size: int = Field(default=4, ge=1, le=32)
+    database_timeout_seconds: int = Field(default=5, ge=1, le=60)
+    crawl_source_id: str = Field(default="kau-main", min_length=1)
