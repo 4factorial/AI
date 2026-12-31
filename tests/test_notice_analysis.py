@@ -340,3 +340,32 @@ def test_new_section_after_eligibility():
 def test_unrelated_deadline_after_separator_is_not_a_second_round():
     r = analyze("신청기간: 12.01~12.10, 교육기간: 12.15~12.20")
     assert r.application_end_at.day == 10
+
+
+@pytest.mark.parametrize("marker", ["1.", "2)", "○", "가.", "-", "■"])
+def test_bare_target_after_list_marker(marker):
+    assert analyze(f"{marker} 대상 재학생").target == "재학생"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "학부생 중 신청기간 내 재학 중인 자",
+        "신청 기간 중 휴학하지 않은 학생",
+        "접수기간 종료 시점에 재학 중인 학생",
+    ],
+)
+def test_schedule_word_inside_condition(value):
+    assert analyze(f"신청대상: {value} 신청기한 12월 31일까지").target == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "첨부파일 참조 바랍니다",
+        "붙임 신청서 참고 부탁드립니다.",
+        "별도 안내문을 확인해 주세요.",
+    ],
+)
+def test_polite_reference_does_not_override_attachment(value):
+    assert analyze(f"신청대상: {value}", "신청대상: 재학생").target == "재학생"

@@ -46,7 +46,14 @@ SKIP = re.compile(
 
 REFERENCE = re.compile(
     r"^(?:첨부|붙임|별도)(?:파일|문서|양식|신청서|자료|안내문|공고문|서식|페이지|링크|\d)*"
-    r"(?:을|를)?(?:참고|참조|확인|안내|공지|예정|바람|하세요|함|[.])*$"
+    r"(?:을|를)?(?:참고|참조|확인|안내|공지|예정|함)*"
+    r"(?:바람|바랍니다|부탁드립니다|하세요|(?:해|하여)?주(?:시기바랍니다|세요|십시오)|입니다)?[.]*$"
+)
+LIST_MARKER = re.compile(
+    r"(?:^|\s)(?:\d{1,2}[.)]|[가나다라마바사아자차카타파하][.)]|[-·□○❍▶■▪●•◦※])\s*$"
+)
+SCHEDULE_VALUE = re.compile(
+    r"^(?:[은는]?[~∼～]?\d|상시|수시|추후|미정|별도|오늘|내일|공고일|게시일|선착순)"
 )
 FIELD_SEPARATOR = TRIM + "는은)]"
 
@@ -66,7 +73,12 @@ def is_boundary(value: str, heading: re.Match[str], field: str) -> bool:
         return False
     if heading.start() and value[heading.start() - 1] not in " \t/|,;":
         return False
-    return bool(after) and after[0] in FIELD_SEPARATOR
+    if not after or after[0] not in FIELD_SEPARATOR:
+        return False
+    # A schedule word can qualify an applicant rather than start a new field.
+    if compact(heading[0]).endswith(("기간", "기한", "일시", "일정", "시작", "마감")):
+        return bool(SCHEDULE_VALUE.match(compact(after.lstrip(TRIM))))
+    return True
 
 
 CONTACT = re.compile(
@@ -85,7 +97,8 @@ def fields(text: str) -> dict[str, str]:
         key = m.lastgroup
         if key == "stop" or key in output:
             continue
-        before = compact(text[max(0, m.start() - 10) : m.start()].split("\n")[-1])
+        prefix = text[max(0, m.start() - 32) : m.start()].split("\n")[-1]
+        before = compact(prefix)
         if key == "target" and before.endswith(
             ("제외", "제한", "비", "선발제외", "제외되는", "평가")
         ):
@@ -98,6 +111,7 @@ def fields(text: str) -> dict[str, str]:
         if (
             compact(m[0]) in {"대상", "대상자", "자격", "요건"}
             and before
+            and not LIST_MARKER.search(prefix)
             and not part.lstrip(" \t").startswith((":", ")", "]", "\n"))
         ):
             continue
