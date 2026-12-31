@@ -1,7 +1,18 @@
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, HttpUrl, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+type AnswerMode = Literal[
+    "off",
+    "basic",
+    "few_shot",
+    "structured",
+    "evidence",
+    "calculation",
+    "adaptive",
+    "hybrid",
+]
 
 type LinkingMode = Literal[
     "off", "keywords", "fuzzy", "semantic", "reranker", "metadata", "adaptive"
@@ -36,3 +47,24 @@ class Settings(BaseSettings):
     query_mode: QueryMode = "off"
     entity_linking: LinkingMode = "off"
     evidence_recovery: RecoveryMode = "off"
+
+    answer_mode: AnswerMode = "off"
+    ollama_url: HttpUrl = HttpUrl("http://127.0.0.1:11434")
+    ollama_model: str = Field(
+        default="gemma4:26b", pattern=r"^[a-zA-Z0-9._-]+(?::[a-zA-Z0-9._-]+)?$"
+    )
+    answer_timeout_seconds: float = Field(default=8.0, gt=0, le=120)
+
+    @field_validator("ollama_url")
+    @classmethod
+    def local_only(cls, url: HttpUrl) -> HttpUrl:
+        if (
+            url.host not in {"localhost", "127.0.0.1", "[::1]"}
+            or url.username
+            or url.password
+            or url.path not in (None, "/")
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("Use a local Ollama server origin")
+        return url
