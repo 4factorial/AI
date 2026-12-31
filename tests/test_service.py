@@ -85,7 +85,7 @@ async def test_health_and_missing_config(client):
 
 @pytest.mark.parametrize(
     ("path", "payload"),
-    [("answer", QUESTION), ("analyze", NOTICE), ("embeddings", EMBED)],
+    [("answer", QUESTION), ("embeddings", EMBED)],
 )
 async def test_no_fake_success(client, path, payload):
     api = await client()
@@ -158,3 +158,29 @@ async def test_sensitive_input_is_not_echoed(client, caplog):
         assert result.status_code == status
         assert "private-text" not in result.text + caplog.text
         assert KEY not in result.text + caplog.text
+
+
+async def test_default_notice_analysis_contract(client):
+    api = await client()
+    data = {
+        **NOTICE,
+        "title": "가상 장학금 모집",
+        "body": "12월 31일 13시 마감",
+        "attachment_text": "신청대상: 재학생\n접수 방법: 온라인 신청",
+    }
+    response = await api.post("/v1/analyze", json=data)
+    assert response.status_code == 200
+    assert response.json() == {
+        "category": "장학",
+        "application_start_at": None,
+        "application_start_has_time": False,
+        "application_end_at": "2026-12-31T13:00:00+09:00",
+        "application_end_has_time": True,
+        "target": "재학생",
+        "application_method": "온라인 신청",
+    }
+    assert (
+        await api.post("/v1/analyze", json={**data, "posted_date": "invalid"})
+    ).status_code == 422
+    api.headers.pop("Authorization")
+    assert (await api.post("/v1/analyze", json=data)).status_code == 401

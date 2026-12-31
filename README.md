@@ -2,7 +2,7 @@
 
 [BE](https://github.com/4factorial/BE)의 `RagClient`와 연결할 검색·추론 코드와 평가 도구를 관리한다. [crawler](https://github.com/4factorial/crawler)는 공지와 첨부파일을 수집한다.
 
-[AI API 명세](docs/api.md)에서 요청 예시와 BE 환경변수를 확인할 수 있다. 현재 Qwen3 임베딩은 선택적으로 실행할 수 있다. 실제 답변 생성과 공지 분석은 후속 작업이다.
+[AI API 명세](docs/api.md)에서 요청 예시와 BE 환경변수를 확인할 수 있다. 현재 Qwen3 임베딩은 선택적으로 실행할 수 있다. 공지 분류와 신청 정보는 [공지 사전 구조화](docs/notice-analysis.md)에서 처리한다. 답변 생성은 후속 작업이다.
 
 ## AI 서버 실행
 

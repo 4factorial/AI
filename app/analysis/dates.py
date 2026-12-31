@@ -1,0 +1,233 @@
+"""Parse Korean student application windows without guessing a missing clock."""
+
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+
+KST = timezone(timedelta(hours=9))
+LABEL = re.compile(
+    r"(?:(?:신청|접수|지원|제출|모집|등록|신청접수|신청및접수|참가신청|원서접수)"
+    r"(?:기간|기한|마감일시|마감일|마감|일정|일시|시작일|시작|종료일|종료)"
+    r"|신청대상및기한(?:가[.]기한)?|입사신청|사전접수|참가등록|설문기간|조사기간)"
+)
+OTHER = re.compile(
+    r"추천(?:공문)?|대학별추천|공문|기관추천|발표|수업|행사|교육|납부|선발|합격자"
+)
+DAY = re.compile(
+    r"(?:(?P<year>20\d{2})(?:년|[./-]))?"
+    r"(?P<month>\d{1,2})(?:월|[./-])(?P<day>\d{1,2})(?!\d)"
+    r"(?:일|\.(?!\d{4}))?(?:\([월화수목금토일](?:요일)?\))?"
+)
+SHORT_DAY = re.compile(r"(?P<day>\d{1,2})일(?:\([월화수목금토일]\))?")
+CLOCK = re.compile(
+    r"(오전|오후)?(\d{1,2})(?::(\d{2})(?::(\d{2}))?|시(?:(\d{1,2})분)?)(?!\d)"
+)
+DASH = re.compile(r"(?:부터)?(?:[~∼～–—-]|부터)")
+PREFIX = re.compile(
+    r"^[)\]]?(?:은|는|이|가)?(?:[:：·▶○-])?(?:연장|변경후|온라인)?[:：~∼～]?"
+)
+END_ONLY = re.compile(
+    r"(?:까지)?(?:신청|접수|제출|지원)?마감(?:일|입니다|$|[.。]|(?=[(]))"
+)
+
+
+# A single missing year is resolved against the posting, not the system clock.
+@dataclass(frozen=True)
+class Point:
+    at: datetime
+    timed: bool
+
+
+Window = tuple[Point | None, Point | None]
+EMPTY: Window = (None, None)
+
+
+def compact(text: str) -> str:
+    # Preserve the boundary between a numeric date and its clock.
+    return re.sub(r"\s+", "", re.sub(r"(?<=\d)\s+(?=\d)", "T", text))
+
+
+def point(s: str, posted: date, first: Point | None = None) -> tuple[Point, str]:
+    m = DAY.match(s)
+    if m:
+        month, day = int(m["month"]), int(m["day"])
+        year = int(m["year"] or (first.at.year if first else posted.year))
+        if not m["year"]:
+            if first and month < first.at.month:
+                if first.at.month < 10 or month > 3:
+                    raise ValueError("ambiguous reverse range")
+                year += 1
+            elif not first and posted.month >= 11 and month <= 2:
+                year += 1
+        at = datetime(year, month, day, tzinfo=KST)
+        s = s[m.end() :]
+    elif first and (m := SHORT_DAY.match(s)):
+        at = first.at.replace(day=int(m["day"]), hour=0, minute=0, second=0)
+        s = s[m.end() :]
+    elif first and first.timed and CLOCK.match(s):
+        at = first.at.replace(hour=0, minute=0)
+    else:
+        raise ValueError("missing date")
+    s = s.removeprefix("T")
+    clock = CLOCK.match(s)
+    if not clock:
+        if re.match(r"(?:오전|오후|\d{1,2}:)", s):
+            raise ValueError("malformed time")
+        return Point(at, False), s
+    ampm, h, minute, second, korean_minute = clock.groups()
+    if s[clock.end() :].startswith(":"):
+        raise ValueError("malformed time")
+    hour = int(h)
+    if ampm:
+        if not 1 <= hour <= 12:
+            raise ValueError("invalid 12-hour clock")
+        hour = hour % 12 + (12 if ampm == "오후" else 0)
+    at = at.replace(
+        hour=hour, minute=int(minute or korean_minute or 0), second=int(second or 0)
+    )
+    return Point(at, True), s[clock.end() :]
+
+
+AMENDMENT = re.compile(r"^(?:까지)?(?:→|=>|->|변경후|에서\d|[(]?(?:연장|변경|정정)전)")
+
+
+ADMIN_PREFIX = re.compile(
+    r"(?:추천|공문|서류보완|선발자|합격자|상담|취소|변경)"
+    r"(?:대상자|서류|명단|공문|대학|서|자|[()·:/])*$"
+)
+NEXT_SECTION = re.compile(
+    r"^(?:까지)?[,/·;]*(?:(?:행사|교육|강의|수업|발표|면접|심사|시험|납부|발대식|선발|결과|합격자|합격)"
+    r"|(?:소속|각)?대학|추천|공문|신청방법|접수방법|문의|장소|대상|유의사항)"
+)
+EXTENSION = re.compile(
+    r"^(?:까지)?[,./※]*(?:[(\[])?(?:기한|기간|마감일)?(?:연장(?:후|기한|마감)?[:：]?|"
+    r"(?=\d[^()\]]{0,32}?(?:까지|로|로서)연장))"
+)
+
+
+def updated_deadline(old: Point, tail: str) -> Point:
+    """Only an explicit, later replacement can supersede a deadline."""
+    if AMENDMENT.match(tail):
+        raise ValueError("ambiguous amendment")
+    marker = EXTENSION.match(tail)
+    if not marker:
+        return old
+    value = tail[marker.end() :]
+    if not DAY.match(value) and not SHORT_DAY.match(value):
+        raise ValueError("missing extension date")
+    new, remaining = point(value, old.at.date(), old)
+    if new.at.date() < old.at.date() or (
+        new.at.date() == old.at.date()
+        and not (new.timed and old.timed and new.at > old.at)
+    ):
+        raise ValueError("extension must be later")
+    if not NEXT_SECTION.match(remaining) and (
+        DAY.search(remaining.split(")", 1)[0][:32])
+        or re.search(r"예정|검토|미정|취소|불가", remaining[:12])
+    ):
+        raise ValueError("ambiguous extension")
+    return new
+
+
+def parse_window(label: str, value: str, posted: date) -> Window:
+    raw = PREFIX.sub("", value, count=1)
+    if not DAY.match(raw):
+        return EMPTY
+    start, tail = point(raw, posted)
+    if AMENDMENT.match(tail):
+        raise ValueError("ambiguous amendment")
+    sep = DASH.match(tail)
+    if sep and re.match(r"(?:오전|오후|\d)", tail[sep.end() :]):
+        end, rest = point(tail[sep.end() :], posted, start)
+        # A daily time window after a date range, e.g. 3.2~3.5 09:00~16:00.
+        if end.timed and not start.timed and DASH.match(rest) and CLOCK.match(rest[1:]):
+            closing, rest = point(rest[1:], posted, end)
+            if closing.at < end.at:
+                raise ValueError("overnight office hours")
+            start = Point(
+                start.at.replace(
+                    hour=end.at.hour, minute=end.at.minute, second=end.at.second
+                ),
+                True,
+            )
+            end = closing
+        end = updated_deadline(end, rest)
+        if end.at.date() < start.at.date() or (
+            start.timed and end.timed and end.at < start.at
+        ):
+            raise ValueError("reverse range")
+        if (
+            not NEXT_SECTION.match(rest)
+            and re.match(r"[,/]|및\d|[~∼～]\d", rest)
+            and DAY.search(rest[:16])
+            and not EXTENSION.match(rest)
+        ):
+            raise ValueError("multiple ranges")
+        return start, end
+    if tail.startswith(("부터", "~", "∼", "～")) and DAY.search(tail[1:18]):
+        raise ValueError("ambiguous end date")
+    if "시작" in label or tail.startswith("부터") or tail in ("~", "∼", "～"):
+        return start, None
+    if (
+        ("기간" in label or "일정" in label)
+        and not tail.startswith(("까지", "마감"))
+        and not re.search("[~∼～]", value[:3])
+    ):
+        return EMPTY
+    return None, updated_deadline(start, tail)
+
+
+def resolve(points: set[Point]) -> Point | None:
+    if not points:
+        return None
+    dated = {p.at.date() for p in points}
+    timed = {p for p in points if p.timed}
+    if len(dated) != 1 or len(timed) > 1:
+        raise ValueError("conflicting application dates")
+    return next(iter(timed or points))
+
+
+def application_window(
+    text: str, posted: date, *, course_registration: bool = False
+) -> Window | None:
+    """None permits another source. EMPTY indicates conflicting/invalid evidence."""
+    s = compact(text)
+    starts, ends = set(), set()
+    try:
+        for m in LABEL.finditer(s):
+            before = s[max(0, m.start() - 20) : m.start()]
+            if ADMIN_PREFIX.search(before):
+                continue
+            if not course_registration and re.search(
+                r"수강(?:[(]장바구니[)])?$", before
+            ):
+                continue
+            start, end = parse_window(m[0], s[m.end() : m.end() + 100], posted)
+            if start:
+                starts.add(start)
+            if end:
+                ends.add(end)
+        if not starts and not ends:
+            for m in DAY.finditer(s):
+                before = s[max(0, m.start() - 16) : m.start()]
+                if OTHER.search(before) or before.endswith(("학년도", "~", "∼", "～")):
+                    continue
+                tail = s[m.end() : m.end() + 30]
+                if "마감" not in tail or re.search(r"\d$", before):
+                    continue
+                end, rest = point(s[m.start() : m.end() + 30], posted)
+                if marker := END_ONLY.match(rest):
+                    ends.add(updated_deadline(end, rest[marker.end() :]))
+        if not starts and not ends:
+            return None
+        start, end = resolve(starts), resolve(ends)
+    except ValueError:
+        return EMPTY
+    if (
+        start
+        and end
+        and start.at > end.at
+        and (start.at.date() != end.at.date() or end.timed)
+    ):
+        return EMPTY
+    return start, end
