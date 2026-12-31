@@ -77,6 +77,25 @@ def _calendar(text: str):
     return years, terms, unknown
 
 
+def _asks_eligibility(q: str) -> bool:
+    # Split the predicate off before looking for noun modifiers: "가능한가요"
+    # and "가능한지 알려줘" must not be mistaken for "가능한 장학금".
+    ending = re.search(
+        r"(?:되나|되니|돼|되겠어|됩니까|가능할까|가능한가|가능해|가능하니|가능한지|"
+        r"가능하나|가능합니까|대상인가|대상이야|대상인지|"
+        r"(?:자격이|할수)있(?:어|나|을까|는지|습니까)|가능\?)"
+        r"(?:요)?(?:알려줘|알려주세요)?[?!.]*$",
+        q,
+    )
+    if ending is None:
+        return False
+    return not re.search(
+        r"목록|리스트|모두|전부|골라|추려|나열|모아|찾아|추천|뭐뭐|어떤|무엇|어떻게|"
+        r"(?:신청|지원|참여|접수)(?:가능한|할수있는)",
+        q[: ending.start()],
+    )
+
+
 def extract(text: str, route: Route, multi: bool) -> QueryInfo:
     q = text.replace(" ", "")
     tags = [
@@ -93,22 +112,7 @@ def extract(text: str, route: Route, multi: bool) -> QueryInfo:
         elif selection.included or selection.excluded:
             slots[key] = sorted(selection.included)
             slots["excluded_" + key] = sorted(selection.excluded)
-    # Only an explicit yes/no ending justifies retaining negative evidence.
-    # Attributive forms such as "신청할 수 있는 장학금" request matching items.
-    verify = bool(
-        slots
-        and re.search(
-            r"(?:되나|되니|돼|되겠어|가능할까|가능한가|가능해|가능하니|가능한지|"
-            r"대상인가|대상이야|대상인지|(?:자격이|할수)있(?:어|나|나요|을까|는지)|가능\?)"
-            r"(?:요)?(?:알려줘|알려주세요)?[?!.]*$",
-            q,
-        )
-        and not re.search(
-            r"목록|리스트|모두|전부|골라|추려|나열|모아|찾아|추천|뭐뭐|어떤|무엇|어떻게|"
-            r"(?:신청|지원|참여|접수)(?:가능한|할수있는)",
-            q,
-        )
-    )
+    verify = bool(slots) and _asks_eligibility(q)
     return QueryInfo(
         route=route,
         intents=[route, *tags] if multi else [route],
