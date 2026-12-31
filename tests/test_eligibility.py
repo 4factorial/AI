@@ -117,6 +117,14 @@ def test_unlabelled_ban_is_not_positive_evidence():
         ("2학년이 신청할 수 있어?", True),
         ("2학년도 신청 대상인가요?", True),
         ("2학년도 되나요?", True),
+        ("가상 장학금 2학년도 신청 가능한가요?", True),
+        ("가상 장학금 2학년도 신청 가능한지 알려줘", True),
+        ("3학년도 지원 가능한가요", True),
+        ("휴학생도 참여 가능한지 알려주세요", True),
+        ("2학년도 신청할 수 있는지 알려줘", True),
+        ("재학생이 신청 가능한 장학금 알려줘", False),
+        ("2학년이 신청 가능한 장학금은 무엇인가요?", False),
+        ("2학년이 지원 가능한 공모전 목록 부탁해", False),
     ],
 )
 def test_eligibility_question_vs_discovery(question, verify):

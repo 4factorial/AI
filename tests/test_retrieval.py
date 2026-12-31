@@ -591,3 +591,11 @@ async def test_explanation_keeps_negative_evidence_but_list_prefers_matches(
             assert not result.understanding.verify_eligibility
             assert [h.analysis_id for h in result.hits] == [82]
         assert result.rerank_status == "applied"
+        fixed = Retriever(indexed, None, mode="fixed", reranker=model, query_mode=mode)
+        for engine in [service, fixed]:
+            result = await engine.search(
+                SearchRequest(question="가상 장학금 2학년도 신청 가능한가요?")
+            )
+            assert result.understanding.verify_eligibility
+            assert result.hits[0].analysis_id == 71
+            assert result.hits[0].condition_checks["grades"] is False
