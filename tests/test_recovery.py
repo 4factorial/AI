@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import date
 from pathlib import Path
 from unittest.mock import Mock
@@ -326,3 +327,236 @@ async def test_semester_word_boundary():
     )
     r = await reason(Mock(), q, initial=[hit], recovery="adaptive")
     assert r.value == 4 and r.unit == "일"
+
+
+@pytest.mark.parametrize(
+    ("query_term", "title_term"),
+    [
+        ("겨울", "겨울"),
+        ("동계", "겨울"),
+        ("동계", "겨울 계절학기"),
+        ("여름", "여름"),
+        ("여름학기", "하계"),
+        ("하계", "여름학기"),
+    ],
+)
+def test_season_aliases_work_in_both_directions(query_term, title_term):
+    q = ReasonRequest(
+        question=f"2027학년도 {query_term} 숙명여자대학교 학점교류 마감일",
+        today="2027-01-01",
+    )
+    (name,) = targets(q, aliases=True)
+    expected = seed(title=f"2027학년도 {title_term} 학점교류(숙대)")
+    other = seed(title=f"2026학년도 {title_term} 학점교류(숙대)", analysis_id=9)
+    assert resolve(name, [other, expected], True) == expected
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+@pytest.mark.parametrize("oversize", ["file", "count", "parent"])
+async def test_limits_cannot_hide_conflicting_recommendations(
+    database, test_url, oversize
+):
+    with psycopg.connect(test_url) as db:
+        if oversize == "parent":
+            db.execute(
+                "UPDATE crawl.notices SET payload=%s WHERE notice_id='a'",
+                (Jsonb({"content": "추천 마감: 2027-01-05" + "x" * 32000}),),
+            )
+        else:
+            for i in range(46 if oversize == "count" else 1):
+                db.execute(
+                    """INSERT INTO crawl.chunks VALUES
+                ('kau-main','a',%s,'attachment','https://example.org/other','1',%s,'h3')""",
+                    (
+                        f"extra{i}",
+                        "추천 마감: 2027-01-05"
+                        + ("x" * 4096 if oversize == "file" else ""),
+                    ),
+                )
+    async with database.pool:
+        async with database.repository() as repo:
+            assert await read_context(repo, seed(), None) is None
+        result = await reason(
+            Retriever(database, None),
+            request("대학 추천 마감일까지 며칠?"),
+            initial=[seed()],
+            recovery="adaptive",
+        )
+        assert result.status == "insufficient" and not result.recovery
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_exact_chunk_limit_and_explicit_origin(database, test_url):
+    with psycopg.connect(test_url) as db:
+        db.execute(
+            """UPDATE crawl.chunks SET body=rpad(body,4096,' ') WHERE chunk_id='file'"""
+        )
+        db.execute("""INSERT INTO crawl.chunks SELECT 'kau-main','a','p'||i,'notice',
+            'https://example.org/notice','body','abc','hx' FROM generate_series(1,45) i""")
+    async with database.pool, database.repository() as repo:
+        ctx = await read_context(repo, seed(), None)
+        assert len(ctx.chunks) == 48
+        assert max(len(p.body) for p in ctx.chunks) == 4096
+        with psycopg.connect(test_url) as db:
+            db.execute(
+                "UPDATE crawl.chunks SET body=repeat('x',4097) WHERE chunk_id='file'"
+            )
+        assert await read_context(repo, seed(), None) is None
+        assert await read_context(repo, seed(), "notice") is not None
+
+
+def pair():
+    a = seed("신청 마감: 2027-01-04")
+    b = seed("신청 마감: 2027-01-06", title="겨울 연수", analysis_id=82, notice_id="b")
+    return a, b
+
+
+def contexts(a, b):
+    def ctx(h, raw):
+        anchor = Passage(h.chunk_id, h.origin, h.source_url, h.locator, h.body)
+        return Context(
+            None,
+            h.body,
+            [
+                anchor,
+                Passage("pdf", "attachment", "https://example.org/handout", "2", raw),
+            ],
+        )
+
+    return {71: ctx(a, "추천 마감: 2027-01-10"), 82: ctx(b, "추천 마감: 2027-01-04")}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("question", "selected"),
+    [
+        ("두 학교 중 대학 추천 마감이 빠른 곳은? 비교해줘", [82]),
+        ("두 학교 중 추천 기한이 더 늦은 곳은?", [71]),
+        ("두 학교 중 학생 신청 마감이 더 빠른 곳은?", [71]),
+        ("내일 추천 마감인 곳만 목록", [82]),
+        ("내일 신청 마감인 곳만 목록", [71]),
+    ],
+)
+async def test_deadline_roles_do_not_mix(monkeypatch, question, selected):
+    a, b = pair()
+    data = contexts(a, b)
+
+    async def read(repo, hit, origin):
+        return data[hit.analysis_id]
+
+    monkeypatch.setattr("app.reasoning.recovery.read_context", read)
+    db = Mock()
+    db.repository.return_value = nullcontext()
+    q = ReasonRequest(question=question, today="2027-01-03", targets=[a.title, b.title])
+    r = await reason(Retriever(db, None), q, initial=[a, b], recovery="adaptive")
+    assert r.status == "computed" and r.selected_ids == selected
+    assert r.evidence == [a, b]
+    if "추천" in question:
+        assert {x.analysis_id for x in r.recovery} == {71, 82}
+        assert all(x.origin == "attachment" for x in r.recovery)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["off", "aliases", "adaptive", "flexible"])
+async def test_no_student_fallback_for_missing_recommendations(monkeypatch, mode):
+    a, b = pair()
+    data = contexts(a, b)
+    data[82] = Context(None, b.body, [])
+
+    async def read(repo, hit, origin):
+        return data[hit.analysis_id]
+
+    monkeypatch.setattr("app.reasoning.recovery.read_context", read)
+    db = Mock()
+    db.repository.return_value = nullcontext()
+    q = ReasonRequest(
+        question="두 학교 중 추천 마감이 더 빠른 곳은?",
+        today="2027-01-03",
+        targets=[a.title, b.title],
+    )
+    r = await reason(Retriever(db, None), q, initial=[a, b], recovery=mode)
+    assert r.status == "insufficient" and not r.selected_ids and 82 in r.unresolved_ids
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_comparison_keeps_parent_during_attachment_recovery(monkeypatch, reverse):
+    a, b = pair()
+    a = a.model_copy(update={"body": "안내 A"})
+    b = b.model_copy(update={"body": "안내 B"})
+    data = {
+        71: Context(None, "안내 A 신청 기한: 2027-01-08", []),
+        82: Context(
+            None,
+            "안내 B",
+            [
+                Passage(
+                    "file",
+                    "attachment",
+                    "https://example.org/guide",
+                    "4",
+                    "신청 기한: 2027-01-06",
+                )
+            ],
+        ),
+    }
+
+    async def read(repo, hit, origin):
+        return data[hit.analysis_id]
+
+    monkeypatch.setattr("app.reasoning.recovery.read_context", read)
+    db = Mock()
+    db.repository.return_value = nullcontext()
+    hits = [b, a] if reverse else [a, b]
+    q = ReasonRequest(
+        question="신청 마감이 더 빠른 곳은?",
+        today="2027-01-03",
+        targets=[h.title for h in hits],
+    )
+    r = await reason(Retriever(db, None), q, initial=hits, recovery="adaptive")
+    assert r.status == "computed" and r.selected_ids == [82]
+    assert r.operands == {71: "2027-01-08", 82: "2027-01-06"}
+    assert {(t.analysis_id, t.method) for t in r.recovery} == {
+        (71, "parent"),
+        (82, "attachment"),
+    }
+    assert r.evidence == hits and not r.unresolved_ids
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "deadline,expected",
+    [
+        ("2027-01-10", 7),
+        ("2027-01-11", None),
+        ("2027-01-10 14:00", None),
+        ("미정", None),
+    ],
+)
+async def test_recommendation_requires_agreement_across_sources(
+    monkeypatch, deadline, expected
+):
+    a, b = pair()
+    ctx = contexts(a, b)[71]
+
+    async def read(repo, hit, origin):
+        body = f"{a.body}\n대학 추천 기한: {deadline}\n추천기한 이후 변경 불가"
+        return Context(None, body, ctx.chunks)
+
+    monkeypatch.setattr("app.reasoning.recovery.read_context", read)
+    db = Mock()
+    db.repository.return_value = nullcontext()
+    r = await reason(
+        Retriever(db, None),
+        request("추천 마감까지 며칠?"),
+        initial=[a],
+        recovery="adaptive",
+    )
+    assert r.value == expected
+    if expected is None:
+        assert r.status == "insufficient" and not r.selected_ids
+    else:
+        assert r.status == "computed"
+        assert {s.origin for s in r.recovery} == {"notice", "attachment"}
