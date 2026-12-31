@@ -668,3 +668,33 @@ async def test_cross_period_endpoints(q, expected):
 async def test_missing_course_end_cannot_use_application_end():
     r = await solve("신청 시작부터 수업 종료까지 며칠?")
     assert r.status == "insufficient"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "q,expected",
+    [
+        ("교육 프로그램 지원 마감까지 며칠 남았어?", 19),
+        ("교육 프로그램 접수 시작까지 며칠?", 9),
+        ("교육 종료까지 며칠?", 36),
+        ("교육 프로그램 신청 기간은 며칠?", 11),
+        ("오늘부터 신청 마감까지 며칠?", 19),
+        ("오늘부터 개강까지 며칠이야?", 31),
+        ("오늘부터 종강까지 며칠 남았어?", 36),
+        ("신청 마감 다음 날과 개강 전날 사이 며칠?", 11),
+        ("신청 마감일과 개강일 사이 며칠?", 11),
+        ("교육 프로그램 지원 시작부터 교육 종료까지 총 며칠?", 28),
+    ],
+)
+async def test_countdown_and_between_schedules(q, expected):
+    req = ReasonRequest(question=q, today="2027-03-01", targets=["초록 캠프"])
+    r = await reason(
+        Mock(),
+        req,
+        initial=[
+            hit(
+                "지원 기간: 2027-03-10 ~ 2027-03-20\n교육 기간: 2027-04-01 ~ 2027-04-06"
+            )
+        ],
+    )
+    assert (r.status, r.value, r.unit) == ("computed", expected, "일")
