@@ -356,3 +356,26 @@ async def test_comma_between_two_requests_remains_a_boundary():
     )
     assert r.status == "insufficient" and not r.selected_ids
     assert r.evidence == [a, b]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("join", ["그리고", "또", "또한", "및", ","])
+@pytest.mark.parametrize(
+    "first", ["신청 방법 알려줘", "접수처가 어디야", "준비 서류가 궁금해"]
+)
+async def test_mixed_requests_cannot_apply_second_deadline_to_first_notice(first, join):
+    a = notice(1, "별빛 천체 관측")
+    b = notice(2, "우주 비행 훈련")
+    question = f"「별빛 천체 관측」 {first} {join} 우주 비행 훈련 신청 마감까지 며칠?"
+    for hits in ([a, b], [a]):
+        r = await ask(hits, question=question)
+        assert r.status == "insufficient" and r.value is None and not r.selected_ids
+        if len(hits) == 2:
+            assert {h.analysis_id for h in r.evidence} == {1, 2}
+
+
+@pytest.mark.anyio
+async def test_join_within_quoted_title_is_not_a_separate_request():
+    a = notice(1, "미래 그리고 우주")
+    r = await ask([a], question="「미래 그리고 우주」, 신청 마감까지 며칠?")
+    assert r.status == "computed" and r.selected_ids == [1]
