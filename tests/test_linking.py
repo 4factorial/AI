@@ -379,3 +379,33 @@ async def test_join_within_quoted_title_is_not_a_separate_request():
     a = notice(1, "미래 그리고 우주")
     r = await ask([a], question="「미래 그리고 우주」, 신청 마감까지 며칠?")
     assert r.status == "computed" and r.selected_ids == [1]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "title,question",
+    [
+        ("미래 그리고 우주", "미래 그리고 우주 신청 마감까지 며칠?"),
+        ("미래 그리고 우주", "미래  그리고   우주 신청 마감까지 며칠?"),
+        ("우주 탐사 방법", "우주 탐사 방법, 신청 마감까지 며칠?"),
+        ("기후, 그리고 미래", "기후, 그리고 미래 신청 마감까지 며칠?"),
+        ("항공 기술 및 접수 방법", "항공 기술 및 접수 방법, 신청 마감까지 며칠?"),
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_unquoted_title_is_a_single_subject(title, question, explicit):
+    a = notice(1, title)
+    r = await ask([a], question=question, targets=[title] if explicit else [])
+    assert r.status == "computed" and r.selected_ids == [1] and r.value == 1
+
+
+@pytest.mark.anyio
+async def test_join_after_full_title_still_splits():
+    a = notice(1, "미래 그리고 우주")
+    b = notice(2, "로봇 체험")
+    r = await ask(
+        [a, b],
+        question="미래 그리고 우주 신청 방법 알려줘 그리고 로봇 체험 마감까지 며칠?",
+    )
+    assert r.status == "insufficient" and not r.selected_ids and r.value is None
+    assert r.evidence == [a, b]
