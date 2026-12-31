@@ -456,3 +456,146 @@ async def test_vector_rerank_after_release_and_live_filters(indexed, test_url):
         filtered = await service.search(request)
         assert filtered.rerank_status == "skipped"
         assert [h.analysis_id for h in filtered.hits] == [71]
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["off", "multi"])
+async def test_query_api_conditions_and_conflict_order(
+    indexed, settings, test_url, mode
+):
+    with psycopg.connect(test_url) as db:
+        db.execute(
+            "UPDATE crawl.notices SET title='2023년 1학기 장학금' WHERE notice_id='a'"
+        )
+        db.execute(
+            "UPDATE crawl.notices SET title='2027년 1학기 장학금' WHERE notice_id='b'"
+        )
+    model = Mock()
+    model.score.return_value = [-2.0, -2.0]
+    app = create_app(
+        settings.model_copy(update={"query_mode": mode, "reranker_mode": "adaptive"}),
+        reranker=model,
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        payload = {
+            "question": "2027년 가상 장학금 목록과 지원 자격",
+            "origin": "attachment",
+        }
+        r = (
+            (await client.post(URL, json=payload, headers=AUTH))
+            .raise_for_status()
+            .json()
+        )
+        assert r["rerank_status"] == "applied"
+        assert all(x["origin"] == "attachment" for x in r["hits"])
+        if mode == "off":
+            assert "understanding" not in r
+            assert "condition_checks" not in r["hits"][0]
+            assert r["hits"][0]["analysis_id"] == 71
+        else:
+            assert r["understanding"]["years"] == [2027]
+            assert [x["analysis_id"] for x in r["hits"]] == [82, 71]
+            assert [x["condition_checks"]["years"] for x in r["hits"]] == [True, False]
+            payload["limit"] = 1
+            model.score.side_effect = RuntimeError()
+            r = (
+                (await client.post(URL, json=payload, headers=AUTH))
+                .raise_for_status()
+                .json()
+            )
+            assert r["rerank_status"] == "fallback"
+            assert [x["analysis_id"] for x in r["hits"]] == [82]
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["conditions", "multi"])
+@pytest.mark.parametrize(
+    ("question", "first", "second", "key"),
+    [
+        ("1~4학년 대상 가상 행사 목록", "2학년", "5학년", "grades"),
+        ("휴학생 제외 가상 행사 목록", "재학생", "휴학생", "enrollment"),
+        ("2학년 가상 행사 목록", "2학년", "2학년 지원 금지", "grades"),
+    ],
+)
+async def test_eligibility_before_final_limit(
+    indexed, test_url, mode, question, first, second, key
+):
+    with psycopg.connect(test_url) as db:
+        for notice, target in [("a", first), ("b", second)]:
+            db.execute(
+                "UPDATE crawl.chunks SET body=%s WHERE notice_id=%s AND source_id='kau-main'",
+                ("가상 행사\n신청 대상: " + target, notice),
+            )
+    model = Mock()
+    # Force the conflicting notice ahead of the eligible one before condition checks.
+    model.score.side_effect = lambda _, docs: [
+        float(doc.endswith(second)) for doc in docs
+    ]
+    async with indexed.pool:
+        service = Retriever(
+            indexed, None, reranker=model, mode="adaptive", query_mode=mode
+        )
+        request = SearchRequest(question=question, limit=1)
+        result = await service.search(request)
+        assert result.rerank_status == "applied"
+        assert [h.analysis_id for h in result.hits] == [71]
+        assert result.hits[0].condition_checks[key] is True
+        both = await service.search(request.model_copy(update={"limit": 2}))
+        assert both.hits[1].condition_checks[key] is False
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["conditions", "multi"])
+async def test_explanation_keeps_negative_evidence_but_list_prefers_matches(
+    indexed, test_url, mode
+):
+    with psycopg.connect(test_url) as db:
+        db.execute("""UPDATE crawl.chunks SET body='가상 장학금 신청 대상: 3학년 이상'
+                        WHERE notice_id='a'""")
+        db.execute("""UPDATE crawl.chunks SET body='가상 신청 대상: 2학년'
+                        WHERE notice_id='b'""")
+    async with indexed.pool:
+        service = Retriever(indexed, None, query_mode=mode)
+        explanation = await service.search(
+            SearchRequest(question="가상 장학금 2학년도 되나요?")
+        )
+        assert explanation.understanding.verify_eligibility
+        assert explanation.hits[0].analysis_id == 71
+        assert explanation.hits[0].condition_checks["grades"] is False
+        listing = await service.search(
+            SearchRequest(question="2학년 대상 가상 장학금 목록")
+        )
+        assert not listing.understanding.verify_eligibility
+        assert listing.hits[0].analysis_id == 82
+        # A relative clause is not an eligibility question. Verify that
+        # applying limit=1 keeps the matching notice, including after BGE.
+        query = SearchRequest(
+            question="2학년이 신청할 수 있는 가상 장학금 알려줘", limit=1
+        )
+        model = Mock()
+        model.score.side_effect = lambda _, docs: [
+            float("3학년" in doc) for doc in docs
+        ]
+        reranked = Retriever(
+            indexed, None, mode="adaptive", reranker=model, query_mode=mode
+        )
+        for engine in [service, reranked]:
+            result = await engine.search(query)
+            assert result.plan.strategy == "list"
+            assert not result.understanding.verify_eligibility
+            assert [h.analysis_id for h in result.hits] == [82]
+        assert result.rerank_status == "applied"
+        fixed = Retriever(indexed, None, mode="fixed", reranker=model, query_mode=mode)
+        for engine in [service, fixed]:
+            result = await engine.search(
+                SearchRequest(question="가상 장학금 2학년도 신청 가능한가요?")
+            )
+            assert result.understanding.verify_eligibility
+            assert result.hits[0].analysis_id == 71
+            assert result.hits[0].condition_checks["grades"] is False

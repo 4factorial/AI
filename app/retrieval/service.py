@@ -1,17 +1,22 @@
 import asyncio
 import logging
 from contextvars import copy_context
+from datetime import datetime
 from math import isfinite
 from time import monotonic
 from typing import Literal
 
+from app.analysis.dates import KST
+from app.config import QueryMode
 from app.db.pool import Database
 from app.db.repository import vector_literal
 from app.providers import Encoder
 from app.retrieval.bm25 import BM25
+from app.retrieval.conditions import QueryInfo, check
 from app.retrieval.policy import Plan, SearchRequest, plan_for
 from app.retrieval.reranker import Reranker
 from app.retrieval.store import Evidence, index_chunks, rank
+from app.retrieval.understanding import QueryAnalyzer
 from app.schemas import Contract
 
 logger = logging.getLogger("uvicorn.error")
@@ -21,6 +26,7 @@ class SearchResponse(Contract):
     plan: Plan
     query_embedded: bool
     hits: list[Evidence]
+    understanding: QueryInfo | None = None
     rerank_status: Literal["applied", "skipped", "fallback"] | None = None
 
 
@@ -38,7 +44,9 @@ class Retriever:
         reranker: Reranker | None = None,
         mode: Literal["off", "fixed", "adaptive"] = "off",
         candidates: int = 20,
+        query_mode: QueryMode = "off",
     ):
+        self.analyzer = QueryAnalyzer(query_mode, encoder)
         self.reranker = reranker
         self.mode = mode
         self.candidates = candidates
@@ -60,18 +68,21 @@ class Retriever:
             return self._index
 
     async def search(self, request: SearchRequest) -> SearchResponse:
-        plan = plan_for(request)
         index = await self._keywords()
         vector = None
-        if self.encoder is None:
-            plan = plan.model_copy(update={"bm25_weight": 1.0})
-        else:
+        if self.encoder is not None:
             vectors = await asyncio.to_thread(self.encoder.encode, [request.question])
             try:
                 (vector,) = vectors
                 vector_literal(vector)
             except (TypeError, ValueError, OverflowError) as exc:
                 raise InvalidQueryVector from exc
+        info = None
+        if self.analyzer.mode != "off":
+            info = await asyncio.to_thread(self.analyzer.analyze, request, vector)
+        plan = plan_for(request, info)
+        if self.encoder is None:
+            plan = plan.model_copy(update={"bm25_weight": 1.0})
         scores = await asyncio.to_thread(index.scores, request.question)
         depth = self.candidate_limit(plan)
         selection = plan.model_copy(update={"limit": depth})
@@ -81,6 +92,11 @@ class Retriever:
         response = SearchResponse(
             plan=plan, query_embedded=vector is not None, hits=hits[: plan.limit]
         )
+        if info is not None:
+            response.understanding = info
+        if self.analyzer.mode in ("conditions", "multi") and info is not None:
+            hits = await asyncio.to_thread(_checked, info, hits)
+            response.hits = _prioritize(hits, info)[: plan.limit]
         if self.mode == "off":
             return response
         if not self._enabled(plan) or len(hits) < 2:
@@ -102,10 +118,11 @@ class Retriever:
             ordered = sorted(
                 zip(hits, logits, strict=True), key=lambda pair: pair[1], reverse=True
             )
-            response.hits = [
+            rescored = [
                 hit.model_copy(update={"rerank_score": float(value)})
-                for hit, value in ordered[: plan.limit]
+                for hit, value in ordered
             ]
+            response.hits = _prioritize(rescored, info)[: plan.limit]
             response.rerank_status = "applied"
         except Exception as exc:  # noqa: BLE001 - isolate optional model failures
             logger.warning("Reranking failed type=%s", type(exc).__name__)
@@ -148,7 +165,12 @@ class Retriever:
         )
 
     def candidate_limit(self, plan: Plan) -> int:
-        if not self._enabled(plan):
+        # Condition ranking still needs candidates before the final cutoff,
+        # even when BGE is disabled (especially for a requested limit of one).
+        if not self._enabled(plan) and not (
+            self.analyzer.mode in {"conditions", "multi"}
+            and plan.strategy in {"list", "compare"}
+        ):
             return plan.limit
         depth = (
             self.candidates
@@ -156,3 +178,28 @@ class Retriever:
             else (30 if plan.strategy == "list" else 20)
         )
         return max(plan.limit, depth)
+
+
+def _checked(info: QueryInfo, hits: list[Evidence]) -> list[Evidence]:
+    today = datetime.now(KST).date()
+    return [
+        h.model_copy(update={"condition_checks": check(info, h.title, h.body, today)})
+        for h in hits
+    ]
+
+
+def _prioritize(hits: list[Evidence], info: QueryInfo | None) -> list[Evidence]:
+    if info is None:
+        return hits
+
+    def conflict(hit: Evidence) -> bool:
+        return any(
+            value is False
+            and not (
+                info.verify_eligibility
+                and key in {"grades", "departments", "enrollment"}
+            )
+            for key, value in (hit.condition_checks or {}).items()
+        )
+
+    return sorted(hits, key=conflict)

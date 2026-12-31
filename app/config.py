@@ -3,6 +3,10 @@ from typing import Literal
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+type QueryMode = Literal[
+    "off", "rules", "morphology", "embedding", "hybrid", "conditions", "multi"
+]
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -21,3 +25,4 @@ class Settings(BaseSettings):
     bm25_cache_seconds: int = Field(default=60, ge=0, le=3600)
     reranker_mode: Literal["off", "fixed", "adaptive"] = "off"
     reranker_candidates: int = Field(default=20, ge=1, le=50)
+    query_mode: QueryMode = "off"

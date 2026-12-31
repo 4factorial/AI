@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
+from app.retrieval.conditions import QueryInfo
 from app.schemas import Contract, Text
 
 
@@ -45,11 +46,20 @@ DOCUMENT = re.compile(
 )
 
 
-def plan_for(request: SearchRequest) -> Plan:
+def plan_for(request: SearchRequest, info: QueryInfo | None = None) -> Plan:
     question = request.question.replace(" ", "")
     document = bool(DOCUMENT.search(question)) or request.origin == "attachment"
     specific = bool(re.search(r"[0-9]|[A-Z]{2,}", request.question))
-    if COMPARE.search(question):
+    if info is not None:
+        strategy = (
+            info.route
+            if info.route != "single"
+            else ("specific" if specific else "general")
+        )
+        count = {"list": 7, "compare": 5, "document": 5}.get(strategy, 3)
+        if len(info.intents) > 1 and strategy in ("list", "compare"):
+            count += 1
+    elif COMPARE.search(question):
         strategy, count = "compare", 5
     elif LIST.search(question):
         strategy, count = "list", 7

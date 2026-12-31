@@ -62,6 +62,7 @@ def create_app(
                 reranker=reranker,
                 mode=settings.reranker_mode,
                 candidates=settings.reranker_candidates,
+                query_mode=settings.query_mode,
             )
             yield
 

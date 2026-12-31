@@ -20,6 +20,9 @@ local = [
     "sentence-transformers>=5.2,<6",
     "transformers>=4.55,<5",
 ]
+morphology = [
+    "kiwipiepy>=0.21,<1",
+]
 
 [tool.uv]
 package = false

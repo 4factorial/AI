@@ -25,6 +25,7 @@ class Evidence(Contract):
     similarity: float | None
     bm25: float
     score: float
+    condition_checks: dict[str, bool | None] | None = None
     rerank_score: float | None = None
 
 
