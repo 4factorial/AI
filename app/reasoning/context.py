@@ -39,19 +39,22 @@ JOIN crawl.chunks anchor USING (source_id,notice_id)
 JOIN LATERAL (
     SELECT jsonb_agg(row_to_json(p) ORDER BY p.chunk_id) AS parts FROM (
         SELECT c.chunk_id, CASE WHEN c.origin='pdf' THEN 'attachment' ELSE c.origin END AS origin,
-               c.source_url,c.locator,c.body
+               c.source_url,c.locator,
+               CASE WHEN length(c.body)<=4096 THEN c.body END AS body
         FROM crawl.chunks c
         WHERE c.source_id=n.source_id AND c.notice_id=n.notice_id
           AND c.origin IN ('notice','attachment','pdf')
           AND (%(origin)s::text IS NULL OR
                 CASE WHEN c.origin='pdf' THEN 'attachment' ELSE c.origin END=%(origin)s)
-          AND length(c.body) BETWEEN 1 AND 4096
+          AND length(c.body)>0
         ORDER BY (c.chunk_id=anchor.chunk_id) DESC,(c.origin='notice') DESC,
                  c.source_url,length(c.locator),c.locator,c.chunk_id
         LIMIT 49
     ) p
 ) x ON true
 WHERE n.source_id=%(source)s AND n.notice_id=%(notice)s AND n.status='ok'
+  AND (%(origin)s::text='attachment' OR jsonb_typeof(n.payload->'content') IS DISTINCT FROM 'string'
+       OR length(n.payload->>'content')<=32000)
   AND n.category=%(board)s AND n.title=%(title)s AND n.source_url=%(notice_url)s
   AND a.id=%(analysis)s AND anchor.chunk_id=%(anchor)s AND anchor.body=%(body)s
   AND anchor.source_url=%(url)s AND anchor.locator=%(locator)s
@@ -82,7 +85,12 @@ async def read_context(
         await cur.execute(SQL, args)
         row = await cur.fetchone()
     # Truncation could hide a second, contradictory source.
-    if not row or not row["parts"] or len(row["parts"]) > 48:
+    if (
+        not row
+        or not row["parts"]
+        or len(row["parts"]) > 48
+        or any(p["body"] is None for p in row["parts"])
+    ):
         return None
     return Context(
         row["published_at"], row["parent"] or "", [Passage(**p) for p in row["parts"]]

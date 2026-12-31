@@ -15,7 +15,7 @@ from app.reasoning.engine import (
     operation,
 )
 from app.reasoning.facts import compact
-from app.reasoning.recovery import canonical, recover
+from app.reasoning.recovery import canonical, recover, season
 from app.retrieval.policy import SearchRequest, plan_for
 from app.retrieval.service import Retriever
 from app.retrieval.store import Evidence
@@ -37,7 +37,7 @@ def targets(req: ReasonRequest, *, aliases: bool = False) -> list[str]:
         return names
     q = req.question
     if aliases:
-        q = q.replace("겨울", "동계").replace("여름", "하계")
+        q = season(q)
     if "교류" in q or (YEAR.search(q) and TERM.search(q)):
         schools = SCHOOL_WITH_PARTICLES if aliases else SCHOOL
         all_years = set(YEAR.findall(q)) if aliases else set()
@@ -107,6 +107,10 @@ async def reason(
 
     async def with_candidates(result: ReasonResult) -> ReasonResult:
         result = await recover(retriever, req, result, features, recovery)
+        # Public comparison failures identify the whole comparison group.
+        # Per-operand retry state is only meaningful during recovery.
+        if result.operation == "compare" and result.unresolved_ids:
+            result.unresolved_ids = [h.analysis_id for h in result.evidence]
         result.candidate_ids = list(candidates)
         result.added_ids = [n for n in candidates if n not in original]
         return result

@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 
+from app.analysis.dates import Point
 from app.reasoning.facts import (
     MONEY,
     NUMBER,
@@ -121,11 +122,46 @@ def operation(q: str) -> Operation:
     ):
         return "number"
     if re.search(
-        r"마감|접수중|(?:신청|지원|접수)(?:가능|할수있)|기간.{0,12}며칠|시한|개강|종강|수업기간|강의기간|교육기간|신청시작|접수시작",
+        r"마감|추천기한|접수중|(?:신청|지원|접수)(?:가능|할수있)|기간.{0,12}며칠|시한|개강|종강|수업기간|강의기간|교육기간|신청시작|접수시작",
         q,
     ):
         return "date"
     return "unsupported"
+
+
+def _operand(q: str, hit: Evidence, today: date) -> tuple[Point | int, str]:
+    if re.search("마감|기한|접수시각|신청시각", q):
+        point = deadline(hit, today)
+    elif re.search(
+        r"개강|종강|수업|(?:강의|수학|교육)(?:기간|일수)|교류.{0,20}(?:시작|끝)", q
+    ):
+        first, last = course(hit, today)
+        if re.search("긴과정|짧은과정|일수|시작부터끝까지", q) or (
+            "기간" in q and not re.search("시작|종료|개강|종강|끝", q)
+        ):
+            return (last.at.date() - first.at.date()).days + 1, "일"
+        if not re.search("개강|시작|종강|끝|종료", q):
+            raise Uncertain
+        point = first if re.search("시작|개강", q) else last
+    else:
+        fields = [
+            (key, unit)
+            for pattern, key, unit in [
+                ("인원|정원|몇명", "people", "명"),
+                ("지원금|장학금|지급액", "money", "원"),
+                ("활동시간|소요시간", "minutes", "분"),
+            ]
+            if re.search(pattern, q)
+        ]
+        if len(fields) != 1:
+            raise Uncertain
+        key, unit = fields[0]
+        return amount(hit, key), unit
+    if "며칠" in q or "몇일" in q:
+        return point, "일"
+    if not point.timed and re.search("시각|몇시간|몇분", q):
+        raise Uncertain
+    return point, "초"
 
 
 def _comparison(
@@ -133,57 +169,34 @@ def _comparison(
 ) -> None:
     if len(hits) < 2:
         raise Uncertain
-    ids = [h.analysis_id for h in hits]
-    if re.search(
-        r"마감|기한|접수시각|신청시각|개강|종강|수업|(?:강의|수학|교육)(?:기간|일수)|교류.{0,20}(?:시작|끝)",
-        q,
-    ):
-        if re.search("마감|기한|접수시각|신청시각", q):
-            points = [deadline(h, today) for h in hits]
-        else:
-            windows = [course(h, today) for h in hits]
-            # Duration requests can explicitly mention both endpoints.
-            if re.search("긴과정|짧은과정|일수|시작부터끝까지", q) or (
-                "기간" in q and not re.search("시작|종료|개강|종강|끝", q)
-            ):
-                durations = [
-                    (end.at.date() - start.at.date()).days + 1 for start, end in windows
-                ]
-                _compare_values(q, ids, durations, "일", result)
-                return
-            if not re.search("개강|시작|종강|끝|종료", q):
-                raise Uncertain
-            index = 0 if re.search("시작|개강", q) else 1
-            points = [w[index] for w in windows]
-        if "며칠" in q or "몇일" in q:
-            values = [p.at.date().toordinal() for p in points]
-            unit = "일"
-        else:
-            if len({p.timed for p in points}) > 1 or (
-                not points[0].timed and re.search("시각|몇시간|몇분", q)
-            ):
-                raise Uncertain
-            values = [int(p.at.timestamp()) for p in points]
-            unit = "초"
-        _compare_values(q, ids, values, unit, result)
-        result.operands = {
-            i: p.at.isoformat() if p.timed else p.at.date().isoformat()
-            for i, p in zip(ids, points, strict=True)
-        }
-        return
-    fields = [
-        (key, unit)
-        for pattern, key, unit in [
-            ("인원|정원|몇명", "people", "명"),
-            ("지원금|장학금|지급액", "money", "원"),
-            ("활동시간|소요시간", "minutes", "분"),
-        ]
-        if re.search(pattern, q)
-    ]
-    if len(fields) != 1:
+    # Only retry operands that failed. A valid operand must survive a later
+    # stage even if the other notices are still missing their own evidence.
+    operands = {}
+    for hit in hits:
+        try:
+            value, unit = _operand(q, hit, today)
+            operands[hit.analysis_id] = value
+        except Uncertain:
+            result.unresolved_ids.append(hit.analysis_id)
+    if result.unresolved_ids:
         raise Uncertain
-    key, unit = fields[0]
-    _compare_values(q, ids, [amount(h, key) for h in hits], unit, result)
+    ids = list(operands)
+    points = [p for p in operands.values() if isinstance(p, Point)]
+    if not points:
+        _compare_values(q, ids, list(operands.values()), unit, result)
+        return
+    if unit == "초" and len({p.timed for p in points}) > 1:
+        result.unresolved_ids = [n for n, p in operands.items() if not p.timed]
+        raise Uncertain
+    values = [
+        p.at.date().toordinal() if unit == "일" else int(p.at.timestamp())
+        for p in points
+    ]
+    _compare_values(q, ids, values, unit, result)
+    result.operands = {
+        i: p.at.isoformat() if p.timed else p.at.date().isoformat()
+        for i, p in zip(ids, points, strict=True)
+    }
 
 
 def _compare_values(
@@ -362,5 +375,6 @@ def compute(
             result.selected_ids = [hit.analysis_id]
         result.status = "computed"
     except Uncertain:
-        result.unresolved_ids = [h.analysis_id for h in hits]
+        if not result.unresolved_ids:
+            result.unresolved_ids = [h.analysis_id for h in hits]
     return result

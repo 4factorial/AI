@@ -3,11 +3,15 @@
 import asyncio
 import re
 from collections.abc import Sequence
+from datetime import date
 
+from app.analysis.dates import DAY, point, updated_deadline
+from app.analysis.dates import compact as date_text
 from app.analysis.notice import CONTACT
 from app.config import RecoveryMode
 from app.reasoning.context import Context, Passage, adjacent, read_context
 from app.reasoning.engine import (
+    QUOTED,
     Features,
     ReasonRequest,
     ReasonResult,
@@ -23,8 +27,16 @@ from app.retrieval.store import Evidence
 ALIASES = {"숙명여대": "숙대", "서울과학기술대": "서울과기대", "한국항공대": "항공대"}
 
 
+def season(value: str) -> str:
+    return re.sub(
+        "여름(?:계절)?학기|겨울(?:계절)?학기|여름|겨울",
+        lambda m: "동계" if m[0].startswith("겨울") else "하계",
+        value,
+    )
+
+
 def canonical(value: str) -> str:
-    value = value.casefold().replace("대학교", "대").replace("여자대", "여대")
+    value = season(value).casefold().replace("대학교", "대").replace("여자대", "여대")
     for full, short in ALIASES.items():
         value = value.replace(full, short)
     return value
@@ -62,8 +74,8 @@ def _parts(hit: Evidence, ctx: Context, step: str, origin: str | None) -> list[P
 def _source(
     hit: Evidence, step: str, part: Passage, notes: list[str], question: str
 ) -> RecoverySource:
-    if "추천마감" in compact(question):
-        pattern = r"추천\s*마감"
+    if RECOMMEND.search(question):
+        pattern = RECOMMEND.pattern
     elif re.search(
         "지원금|장학금|지급액|잔여인원|남은인원|활동시간", compact(question)
     ):
@@ -94,7 +106,6 @@ def _expand(
     step: str,
     mode: RecoveryMode,
     req: ReasonRequest,
-    recommendation: bool,
 ) -> tuple[Evidence, list[RecoverySource]]:
     parts = _parts(hit, ctx, step, req.origin)
     if not parts:
@@ -104,9 +115,7 @@ def _expand(
     notes = []
     if step == "attachment":
         # Never concatenate independent files into one synthetic deadline.
-        if recommendation:
-            parts = [p for p in parts if "추천마감" in compact(p.body)]
-        elif re.search(
+        if re.search(
             "지원금|장학금|지급액|잔여인원|남은인원|활동시간", compact(req.question)
         ):
             parts = [
@@ -131,7 +140,7 @@ def _expand(
             ]
         if len(parts) != 1:
             return hit, []
-    if step == "attachment" and not recommendation and req.origin is None:
+    if step == "attachment" and req.origin is None:
         # Combine labelled facts, never stitch two different files together.
         parent = (
             ctx.parent
@@ -141,16 +150,6 @@ def _expand(
         if parent:
             parts = [Passage("", "notice", hit.notice_url, "body", parent), *parts]
     raw = _join(parts, hit.title)
-    if recommendation:
-        # Keep the institution's deadline separate from the applicant's deadline.
-        if compact(raw).count("추천마감") != 1:
-            return hit, []
-        matches = re.findall(
-            r"추천\s*마감(?:일시|일)?\s*[:：]?\s*(20\d\d[./년-][^\n]{1,55})", raw
-        )
-        if len(matches) != 1:
-            return hit, []
-        raw = "신청마감: " + matches[0]
     body, notes = normalize(
         raw, hit.title, ctx.published, years=years, flexible=flexible
     )
@@ -175,7 +174,6 @@ def _retry(
     contexts: dict[int, Context],
     features: Features,
     mode: RecoveryMode,
-    recommendation: bool,
 ) -> ReasonResult:
     stages = {
         "adjacent": ["adjacent"],
@@ -192,8 +190,6 @@ def _retry(
     ):
         # The host university's deadline takes precedence over the partner PDF.
         steps = ["parent", "chunk", "adjacent", "attachment"]
-    if recommendation:
-        steps = ["attachment"]
     original = result.evidence
     working = list(original)
     recovered = []
@@ -205,7 +201,7 @@ def _retry(
             if not ctx or hit.analysis_id not in result.unresolved_ids:
                 hits.append(hit)
                 continue
-            expanded, used = _expand(hit, ctx, step, mode, req, recommendation)
+            expanded, used = _expand(hit, ctx, step, mode, req)
             hits.append(expanded)
             traces.extend(used)
         if not traces:
@@ -221,9 +217,9 @@ def _retry(
             attempt.evidence = original
             attempt.recovery = recovered + traces
             return attempt
-        if attempt.status == "partial" and set(attempt.unresolved_ids) < set(
-            result.unresolved_ids
-        ):
+        if (attempt.status == "partial" or attempt.operation == "compare") and set(
+            attempt.unresolved_ids
+        ) < set(result.unresolved_ids):
             pending = set(attempt.unresolved_ids)
             recovered.extend(t for t in traces if t.analysis_id not in pending)
             working = [
@@ -236,6 +232,119 @@ def _retry(
     return result
 
 
+RECOMMEND = re.compile(r"추천\s*(?:마감(?:일시|일)?|기한)")
+
+
+def _recommendation_sources(
+    hit: Evidence, ctx: Context, req: ReasonRequest
+) -> list[Passage]:
+    # Use the parent once, rather than counting overlapping copies as votes.
+    allowed = [p for p in ctx.chunks if not req.origin or p.origin == req.origin]
+    if ctx.parent and req.origin != "attachment":
+        if any(
+            p.origin == "notice"
+            and RECOMMEND.search(p.body)
+            and compact(p.body.removeprefix(hit.title + "\n"))
+            not in compact(ctx.parent)
+            for p in allowed
+        ):
+            return []
+        allowed = [p for p in allowed if p.origin != "notice"]
+        allowed.append(Passage("", "notice", hit.notice_url, "body", ctx.parent))
+    return [p for p in allowed if RECOMMEND.search(p.body)]
+
+
+def _recommendation_body(
+    hit: Evidence, ctx: Context, req: ReasonRequest, mode: RecoveryMode
+) -> tuple[str, list[RecoverySource]]:
+    sources = _recommendation_sources(hit, ctx, req)
+    if not sources:
+        return "", []
+    # A table may repeat the same date as the body. Require consensus across
+    # every labelled value, including time precision, before using the date.
+    values = set()
+    traces = []
+    for source in sources:
+        found = False
+        notes = []
+        for raw in RECOMMEND.split(source.body)[1:]:
+            raw = raw.strip(" :：")
+            if re.match(r"(?:이후|이전|엄수|준수)", raw):
+                continue
+            raw = re.split(
+                r"(?:신청|접수|등록|지원|수업|강의)\s*(?:마감|기한|기간|일정)", raw, 1
+            )[0]
+            value, inferred = normalize(
+                "신청마감:" + raw,
+                hit.title,
+                ctx.published,
+                years=mode == "adaptive",
+                flexible=True,
+            )
+            field = date_text(value.split(":", 1)[1])
+            if not re.match(r"20\d{2}[./년-]", field):
+                return "", []
+            try:
+                first, tail = point(field, date(int(field[:4]), 1, 1))
+                end = updated_deadline(first, tail)
+            except ValueError:
+                return "", []
+            if end == first and (
+                DAY.match(tail.lstrip(".,/또는및~")) or re.match("미정|변경예정", tail)
+            ):
+                return "", []
+            values.add(end)
+            if len(values) > 1:
+                return "", []
+            found = True
+            notes.extend(inferred)
+        if found:
+            method = (
+                "attachment"
+                if source.origin == "attachment"
+                else "parent"
+                if not source.chunk_id
+                else "chunk"
+            )
+            traces.append(_source(hit, method, source, notes, req.question))
+    if not values:
+        return "", []
+    end = values.pop()
+    return "신청마감: " + end.at.strftime(
+        "%Y-%m-%d %H:%M:%S" if end.timed else "%Y-%m-%d"
+    ), traces
+
+
+def _recommendations(
+    req: ReasonRequest,
+    result: ReasonResult,
+    contexts: dict[int, Context],
+    features: Features,
+    mode: RecoveryMode,
+) -> ReasonResult:
+    # Use a closed set of role-specific facts: no applicant deadline may fill
+    # an unknown recommendation, including in comparisons and partial lists.
+    hits = []
+    traces = []
+    for hit in result.evidence:
+        body = ""
+        ctx = contexts.get(hit.analysis_id)
+        if ctx:
+            body, used = _recommendation_body(hit, ctx, req, mode)
+            traces.extend(used)
+        hits.append(hit.model_copy(update={"body": body}))
+    attempt = compute(
+        req.model_copy(update={"question": RECOMMEND.sub("추천마감", req.question)}),
+        hits,
+        named=result.scope == "targets",
+        missing=result.missing,
+        features=features,
+    )
+    attempt.evidence = result.evidence
+    attempt.recovery = traces
+    return attempt
+
+
 async def recover(
     retriever: Retriever,
     req: ReasonRequest,
@@ -243,36 +352,86 @@ async def recover(
     features: Features,
     mode: RecoveryMode,
 ) -> ReasonResult:
-    if mode in ("off", "aliases") or not result.evidence:
+    if not result.evidence or result.status == "unsupported":
         return result
-    recommendation = bool(re.search(r"추천마감", compact(req.question))) and mode in (
-        "adaptive",
-        "flexible",
-    )
-    if (
-        recommendation
-        and result.operation == "date"
-        and len(result.evidence) == 1
-        and not result.missing
-    ):
-        result = ReasonResult(
+    question = QUOTED.sub("", req.question)
+    recommendation = bool(RECOMMEND.search(question))
+    if recommendation and re.search(r"(?:신청|지원|접수)\s*(?:기한|마감)", question):
+        return ReasonResult(
             operation=result.operation,
             scope=result.scope,
             status="insufficient",
             evidence=result.evidence,
-            unresolved_ids=[result.evidence[0].analysis_id],
+            missing=result.missing,
+            unresolved_ids=[h.analysis_id for h in result.evidence],
         )
+    if recommendation and mode not in ("adaptive", "flexible"):
+        # Disabled modes can use the retrieved chunk only.
+        contexts = {
+            h.analysis_id: Context(
+                None,
+                "",
+                [Passage(h.chunk_id, h.origin, h.source_url, h.locator, h.body)],
+            )
+            for h in result.evidence
+        }
+        attempt = _recommendations(req, result, contexts, features, mode)
+        attempt.recovery = []
+        return attempt
+    if mode in ("off", "aliases"):
+        return result
+    if recommendation:
+        pending = {h.analysis_id for h in result.evidence}
     else:
-        recommendation = False
-    if result.status not in ("partial", "insufficient") or not result.unresolved_ids:
+        pending = set(result.unresolved_ids)
+    # A partner attachment may have its own application date. For host
+    # deadlines explicitly requested without an origin filter, check the notice.
+    prefer_parent = (
+        mode == "adaptive"
+        and req.origin is None
+        and re.search(r"(?:신청|지원|접수)\s*(?:기한|마감)", question)
+    )
+    if prefer_parent:
+        pending.update(
+            h.analysis_id for h in result.evidence if h.origin == "attachment"
+        )
+    if not pending:
         return result
     contexts = {}
     async with retriever.database.repository() as repo:
         for hit in result.evidence:
-            if hit.analysis_id in result.unresolved_ids:
+            if hit.analysis_id in pending:
                 ctx = await read_context(repo, hit, req.origin)
                 if ctx:
                     contexts[hit.analysis_id] = ctx
-    return await asyncio.to_thread(
-        _retry, req, result, contexts, features, mode, recommendation
-    )
+    if recommendation:
+        return await asyncio.to_thread(
+            _recommendations, req, result, contexts, features, mode
+        )
+    if prefer_parent:
+        checked = []
+        traces = []
+        for hit in result.evidence:
+            if hit.origin == "attachment" and hit.analysis_id in contexts:
+                parent, used = _expand(
+                    hit, contexts[hit.analysis_id], "parent", mode, req
+                )
+                if used and re.search(
+                    r"(신청|지원|접수)(마감|기한|기간)", compact(parent.body)
+                ):
+                    traces.extend(used)
+                    hit = parent
+            checked.append(hit)
+        if traces:
+            attempt = compute(
+                req,
+                checked,
+                named=result.scope == "targets",
+                missing=result.missing,
+                features=features,
+            )
+            attempt.evidence = result.evidence
+            attempt.recovery = traces
+            if attempt.status == "computed" or result.status == "computed":
+                return attempt
+    return await asyncio.to_thread(_retry, req, result, contexts, features, mode)
