@@ -560,3 +560,98 @@ async def test_recommendation_requires_agreement_across_sources(
     else:
         assert r.status == "computed"
         assert {s.origin for s in r.recovery} == {"notice", "attachment"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "period,expected",
+    [
+        ("2027-01-05∼2027-01-07", 4),
+        ("2027-01-05부터 7일까지", 4),
+        ("2027-01-05 ~ 1/7 16:00", 4),
+        ("2027-01-07 ~ 2027-01-05", None),
+        ("2027-01-05 ~ 미정", None),
+        ("2027-01-05 또는 2027-01-07", None),
+    ],
+)
+async def test_recommendation_uses_range_end(monkeypatch, period, expected):
+    a = seed("추천 마감: " + period)
+
+    async def read(repo, hit, origin):
+        return Context(None, hit.body, [])
+
+    monkeypatch.setattr("app.reasoning.recovery.read_context", read)
+    db = Mock()
+    db.repository.return_value = nullcontext()
+    r = await reason(
+        Retriever(db, None),
+        request("추천 마감까지 며칠?"),
+        initial=[a],
+        recovery="adaptive",
+    )
+    assert r.value == expected
+    assert r.status == ("computed" if expected is not None else "insufficient")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["adaptive", "off"])
+async def test_recommendation_keeps_people_filter(monkeypatch, mode):
+    a, b = pair()
+    body = "신청 마감: 2027-01-06\n추천 마감: 2027-01-04\n모집 인원: "
+    a = a.model_copy(update={"body": body + "20명"})
+    b = b.model_copy(update={"body": body + "19명"})
+
+    async def read(repo, hit, origin):
+        return Context(None, hit.body, [])
+
+    monkeypatch.setattr("app.reasoning.recovery.read_context", read)
+    db = Mock()
+    db.repository.return_value = nullcontext()
+    q = ReasonRequest(
+        question="내일 추천 마감인 곳 중 모집 인원 20명 이상 목록",
+        today="2027-01-03",
+        targets=[a.title, b.title],
+    )
+    r = await reason(Retriever(db, None), q, initial=[a, b], recovery=mode)
+    assert r.status == "computed" and r.selected_ids == [71]
+    assert r.evidence == [a, b]
+
+
+@pytest.mark.anyio
+async def test_corrected_parent_survives_pending_comparison(monkeypatch):
+    a, b = pair()
+    a = a.model_copy(update={"origin": "attachment", "body": "신청 마감: 2027-01-10"})
+    b = b.model_copy(update={"body": "안내"})
+    data = {
+        71: Context(None, "신청 마감: 2027-01-04", []),
+        82: Context(
+            None,
+            "안내",
+            [
+                Passage(
+                    "pdf",
+                    "attachment",
+                    "https://example.org/guide",
+                    "2",
+                    "신청 마감: 2027-01-06",
+                )
+            ],
+        ),
+    }
+
+    async def read(repo, hit, origin):
+        return data[hit.analysis_id]
+
+    monkeypatch.setattr("app.reasoning.recovery.read_context", read)
+    db = Mock()
+    db.repository.return_value = nullcontext()
+    q = ReasonRequest(
+        question="신청 마감이 더 빠른 곳은?",
+        today="2027-01-03",
+        targets=[a.title, b.title],
+    )
+    r = await reason(Retriever(db, None), q, initial=[a, b], recovery="adaptive")
+    assert r.status == "computed" and r.selected_ids == [71]
+    assert r.evidence == [a, b]
+    assert (71, "parent") in [(t.analysis_id, t.method) for t in r.recovery]
+    assert (82, "attachment") in [(t.analysis_id, t.method) for t in r.recovery]
