@@ -49,7 +49,21 @@ class ReasonRequest(SearchRequest):
         return value
 
 
+class RecoverySource(Contract):
+    analysis_id: int
+    method: str
+    chunk_id: str | None
+    origin: str
+    source_url: str
+    locator: str
+    excerpt: str
+    inferred_dates: list[str]
+
+
 class ReasonResult(Contract):
+    recovery: list[RecoverySource] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
     operation: Operation
     status: Literal["computed", "partial", "insufficient", "unsupported"]
     scope: Literal["targets", "retrieved"]
