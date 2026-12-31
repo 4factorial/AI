@@ -572,6 +572,13 @@ async def test_recommendation_requires_agreement_across_sources(
         ("2027-01-07 ~ 2027-01-05", None),
         ("2027-01-05 ~ 미정", None),
         ("2027-01-05 또는 2027-01-07", None),
+        ("2027-01-05 ~ 2027-01-07 또는 2027-01-09", None),
+        ("2027-01-05∼1/7 혹은 9일", None),
+        ("2027-01-05 ~ 1/7 16:00 또는 17:00", None),
+        ("2027-01-05 ~ 1/7까지 (또는 1월 9일)", None),
+        ("2027-01-05 ~ 1/7 ~ 미정", None),
+        ("2027-01-05 ~ 1/7 연장: 1/9", 6),
+        ("2027-01-05 ~ 1/7 선발 발표: 1/9", 4),
     ],
 )
 async def test_recommendation_uses_range_end(monkeypatch, period, expected):
