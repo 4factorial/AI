@@ -15,6 +15,7 @@ from app.reasoning.facts import (
     Value,
     amount,
     arithmetic,
+    availability_reference,
     compact,
     course,
     deadline,
@@ -87,17 +88,25 @@ def operation(q: str) -> Operation:
         r"비교(?!과)|차이|더(?:빠른|늦은|많은|큰|적은|작은)|어느쪽|각각|나란히|더긴", q
     ):
         return "compare"
+    if re.search(
+        r"(?:신청|접수|등록)(?:기간)?(?:시작|종료|개시)|(?:수업|강의)(?:시작|종료)", q
+    ) and re.search("며칠|몇일|몇분|몇시간|언제|몇시", q):
+        return "date"
     if rule_route(q) == "list" or re.search(
         r"중.+(?:(?:곳|사업|학교|공지|행사|대상)만|목록)|마감되는곳", q
     ):
         return "list"
+    if re.search("얼마|몇원", q) and re.search(
+        "장학금|지원금|지급액|요금|비용|이용료", q
+    ):
+        return "number"
     if re.search(
         r"초과|잔여|남은인원|몇명남|줄여|총액|합계|총비용|총요금|몇학점남|총몇분|총얼마|얼마씩|총몇원",
         q,
     ):
         return "number"
     if re.search(
-        r"마감|접수중|신청가능|신청할수있|기간.{0,12}며칠|시한|개강|종강|수업기간|강의기간|신청시작|접수시작",
+        r"마감|접수중|(?:신청|지원|접수)(?:가능|할수있)|기간.{0,12}며칠|시한|개강|종강|수업기간|강의기간|신청시작|접수시작",
         q,
     ):
         return "date"
@@ -111,13 +120,17 @@ def _comparison(
         raise Uncertain
     ids = [h.analysis_id for h in hits]
     if re.search(
-        r"마감|기한|접수시각|신청시각|개강|종강|수업|강의기간|교류.{0,20}(?:시작|끝)", q
+        r"마감|기한|접수시각|신청시각|개강|종강|수업|(?:강의|수학|교육)(?:기간|일수)|교류.{0,20}(?:시작|끝)",
+        q,
     ):
         if re.search("마감|기한|접수시각|신청시각", q):
             points = [deadline(h, today) for h in hits]
         else:
             windows = [course(h, today) for h in hits]
-            if re.search("긴과정|일수|기간이더", q):
+            # Duration requests can explicitly mention both endpoints.
+            if re.search("긴과정|짧은과정|일수|시작부터끝까지", q) or (
+                "기간" in q and not re.search("시작|종료|개강|종강|끝", q)
+            ):
                 durations = [
                     (end.at.date() - start.at.date()).days + 1 for start, end in windows
                 ]
@@ -202,10 +215,16 @@ def _matches(q: str, hit: Evidence, req: ReasonRequest) -> bool:
         if ref is None or not end.timed:
             raise Uncertain
         checks["deadline"] = ref <= end.at
-    elif re.search(
-        "현재|지금|아직|모집중|접수중|신청기간중|마감전|마감된|마감한|접수종료", q
-    ) or (info.open_only and not checks):
-        state = status(hit, req.today, req.at)
+    elif (
+        re.search(
+            "현재|지금|아직|모집중|접수중|신청기간중|마감전|마감된|마감한|접수종료", q
+        )
+        or info.open_only
+        or re.search(r"(?:신청|지원|접수)(?:가능|할수있)", q)
+    ):
+        if False in checks.values():
+            return False
+        state = status(hit, *availability_reference(q, req.today, req.at))
         checks["state"] = state == (
             "closed" if re.search("마감된|마감한|접수종료", q) else "open"
         )
@@ -269,7 +288,6 @@ def compute(
     *,
     named: bool,
     missing: list[str],
-    added: list[int],
     features: Features,
 ) -> ReasonResult:
     q = compact(QUOTED.sub("", req.question))
@@ -279,7 +297,6 @@ def compute(
         status="insufficient",
         scope="targets" if named else "retrieved",
         missing=missing,
-        added_ids=added,
         evidence=hits,
     )
     if not {

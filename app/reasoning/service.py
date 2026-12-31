@@ -77,8 +77,12 @@ async def reason(
     if initial is None:
         initial = (await retriever.search(base, today=req.today)).hits
 
+    candidates = {h.analysis_id: h for h in initial}
+    original = set(candidates)
+
     def with_candidates(result: ReasonResult) -> ReasonResult:
-        result.candidate_ids = [h.analysis_id for h in initial] + result.added_ids
+        result.candidate_ids = list(candidates)
+        result.added_ids = [n for n in candidates if n not in original]
         return result
 
     names = targets(req)
@@ -88,7 +92,7 @@ async def reason(
             # Avoid computing with an unrelated top hit for an ambiguous question.
             hits = [h for h in hits if compact(h.title) in compact(req.question)]
         return with_candidates(
-            compute(req, hits, named=False, missing=[], added=[], features=features)
+            compute(req, hits, named=False, missing=[], features=features)
         )
     if len(names) > MAX_TARGETS or any(
         not 2 <= len(n) <= 120 or not re.search(r"[가-힣a-zA-Z0-9]", n) for n in names
@@ -99,7 +103,6 @@ async def reason(
             )
         )
 
-    candidates = {h.analysis_id: h for h in initial}
     if features.supplement:
         queries = [
             SearchRequest(
@@ -123,14 +126,12 @@ async def reason(
             missing.append(name)
         else:
             chosen[hit.analysis_id] = hit
-    old = {h.analysis_id for h in initial}
     return with_candidates(
         compute(
             req,
             list(chosen.values()),
             named=True,
             missing=missing,
-            added=[n for n in chosen if n not in old],
             features=features,
         )
     )
