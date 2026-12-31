@@ -10,6 +10,7 @@ BE가 이미 호출하는 경로는 임베딩뿐이다. 공지 분석과 검색�
 | GET /v1/health/database | 내부 상태 확인 | Bearer 인증 후 DB와 pgvector 조회 가능 여부 확인. 미설정 또는 장애 시 503 |
 | POST /v1/embeddings | embed | 로컬 모델 활성화 시 벡터 반환 |
 | POST /v1/search | 내부 근거 검색 | [질문별 검색 전략과 반환 필드](retrieval.md) |
+| POST /v1/reason | 내부 계산 | [날짜·숫자 계산과 복수 문서 추론](reasoning.md) |
 | POST /v1/answer | answer | RagService 연결 전 503 |
 | POST /v1/analyze | analyze | 기본 규칙 분석기로 공지 정보 추출 |
 
