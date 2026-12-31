@@ -31,6 +31,16 @@ LOCAL_EMBEDDINGS=true uv run --locked --group local uvicorn app.main:app --host 
 
 [PostgreSQL 및 pgvector 설정](docs/database.md)을 참고한다. DATABASE_URL을 생략하면 DB 없이 실행할 수 있다. 연결 상태는 인증 후 GET /v1/health/database에서 확인한다.
 
+## 공지 근거 검색
+
+[Adaptive Hybrid RAG 검색](docs/retrieval.md)은 제목이 포함된 본문 및 첨부 청크에서 공지별 근거를 뽑는다. DB 연결과 BE 공지 ID가 필요하다. LOCAL_EMBEDDINGS를 끄면 BM25만 사용한다. 아래 예시는 서버와 같은 키를 설정한 터미널에서 실행한다.
+
+```sh
+curl -fsS http://127.0.0.1:8001/v1/search \
+  -H "Authorization: Bearer $AI_API_KEY" \
+  --json '{"question":"신청 가능한 교내 공모전 목록","board":"general"}'
+```
+
 ## 자동 임베딩 Worker
 
 [Worker 실행 문서](docs/worker.md)를 참고한다. DATABASE_URL을 설정하고 아래 명령으로 먼저 대상 수를 확인한다.

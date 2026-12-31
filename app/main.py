@@ -16,6 +16,8 @@ from app.analysis.notice import analyze_notice
 from app.config import Settings
 from app.db.pool import Database
 from app.providers import Encoder, LocalEncoder, RagService
+from app.retrieval.policy import SearchRequest
+from app.retrieval.service import InvalidQueryVector, Retriever, SearchResponse
 from app.schemas import (
     AnswerRequest,
     EmbeddingItem,
@@ -48,6 +50,9 @@ def create_app(
         database = Database(settings)
         async with database.pool:
             api.state.database = database
+            api.state.retriever = Retriever(
+                database, encoder, settings.bm25_cache_seconds
+            )
             yield
 
     api = FastAPI(title="KAU internal AI", version="0.1.0", lifespan=lifespan)
@@ -107,6 +112,18 @@ def create_app(
         except Error:
             raise HTTPException(503, "database_unavailable") from None
         return {"status": "ok"}
+
+    @router.post("/search")
+    async def search(request: Request, payload: SearchRequest) -> SearchResponse:
+        retriever = getattr(request.app.state, "retriever", None)
+        if retriever is None:
+            raise HTTPException(503, "database_not_configured")
+        try:
+            return await retriever.search(payload)
+        except InvalidQueryVector:
+            raise HTTPException(502, "invalid_embedding") from None
+        except Error:
+            raise HTTPException(503, "database_unavailable") from None
 
     @router.post("/answer")
     async def answer(payload: AnswerRequest) -> RagResult:

@@ -18,3 +18,4 @@ class Settings(BaseSettings):
     database_pool_size: int = Field(default=4, ge=1, le=32)
     database_timeout_seconds: int = Field(default=5, ge=1, le=60)
     crawl_source_id: str = Field(default="kau-main", min_length=1)
+    bm25_cache_seconds: int = Field(default=60, ge=0, le=3600)
