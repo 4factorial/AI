@@ -232,9 +232,10 @@ def _compare_values(
         result.unit = unit
 
 
-def _matches(q: str, hit: Evidence, req: ReasonRequest) -> bool:
+def _matches(q: str, hit: Evidence, req: ReasonRequest, facts: Evidence) -> bool:
+    # The schedule can be role-specific. Keep all unrelated filter inputs.
     info = extract(q, "list", True)
-    checks = check(info, hit.title, hit.body, req.today)
+    checks = check(info, facts.title, facts.body, req.today)
     checks.pop("category", None)
     checks.pop("open", None)
     if "마감" in q and re.search("지나지않|넘지않", q):
@@ -276,7 +277,7 @@ def _matches(q: str, hit: Evidence, req: ReasonRequest) -> bool:
             day = date.fromisoformat(dates[0])
         except ValueError as exc:
             raise Uncertain from exc
-        checks["course_end"] = course(hit, req.today)[1].at.date() == day
+        checks["course_end"] = course(facts, req.today)[1].at.date() == day
     if re.search("가장|최초|최종|동률", q):
         raise Uncertain
     if re.search("또는|혹은", q):
@@ -287,7 +288,7 @@ def _matches(q: str, hit: Evidence, req: ReasonRequest) -> bool:
             n = int(m[1].replace(",", ""))
             if key == "money":
                 n *= {None: 1, "만": 10000, "천": 1000}[m[2]]
-            actual = amount(hit, key)
+            actual = amount(facts, key)
             checks[f"{key}{i}"] = {
                 "이상": actual >= n,
                 "이하": actual <= n,
@@ -317,6 +318,7 @@ def compute(
     named: bool,
     missing: list[str],
     features: Features,
+    list_facts: dict[int, Evidence] | None = None,
 ) -> ReasonResult:
     q = compact(QUOTED.sub("", req.question))
     op = operation(q)
@@ -341,7 +343,8 @@ def compute(
     if op == "list":
         for h in hits:
             try:
-                if _matches(q, h, req):
+                facts = list_facts[h.analysis_id] if list_facts is not None else h
+                if _matches(q, h, req, facts):
                     result.selected_ids.append(h.analysis_id)
             except Uncertain:
                 result.unresolved_ids.append(h.analysis_id)

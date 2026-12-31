@@ -5,7 +5,7 @@ import re
 from collections.abc import Sequence
 from datetime import date
 
-from app.analysis.dates import DAY, point, updated_deadline
+from app.analysis.dates import DASH, DAY, parse_window, point
 from app.analysis.dates import compact as date_text
 from app.analysis.notice import CONTACT
 from app.config import RecoveryMode
@@ -174,6 +174,7 @@ def _retry(
     contexts: dict[int, Context],
     features: Features,
     mode: RecoveryMode,
+    checked: list[Evidence] | None = None,
 ) -> ReasonResult:
     stages = {
         "adjacent": ["adjacent"],
@@ -191,8 +192,8 @@ def _retry(
         # The host university's deadline takes precedence over the partner PDF.
         steps = ["parent", "chunk", "adjacent", "attachment"]
     original = result.evidence
-    working = list(original)
-    recovered = []
+    working = checked if checked is not None else list(original)
+    recovered = list(result.recovery)
     for step in steps:
         hits = []
         traces = []
@@ -285,12 +286,23 @@ def _recommendation_body(
             if not re.match(r"20\d{2}[./년-]", field):
                 return "", []
             try:
-                first, tail = point(field, date(int(field[:4]), 1, 1))
-                end = updated_deadline(first, tail)
+                posted = date(int(field[:4]), 1, 1)
+                first, tail = point(field, posted)
+                _, end = parse_window("마감", field, posted)
             except ValueError:
                 return "", []
-            if end == first and (
-                DAY.match(tail.lstrip(".,/또는및~")) or re.match("미정|변경예정", tail)
+            if end is None or (
+                end == first
+                and (
+                    DAY.match(tail.lstrip(".,/또는및"))
+                    or re.match("미정|변경예정", tail)
+                    or (
+                        DASH.match(tail)
+                        and not re.match(
+                            r"(?:오전|오후|\d)", DASH.sub("", tail, count=1)
+                        )
+                    )
+                )
             ):
                 return "", []
             values.add(end)
@@ -339,6 +351,7 @@ def _recommendations(
         named=result.scope == "targets",
         missing=result.missing,
         features=features,
+        list_facts={h.analysis_id: h for h in result.evidence},
     )
     attempt.evidence = result.evidence
     attempt.recovery = traces
@@ -434,4 +447,8 @@ async def recover(
             attempt.recovery = traces
             if attempt.status == "computed" or result.status == "computed":
                 return attempt
+            # Keep corrected host dates while other notices still need recovery.
+            return await asyncio.to_thread(
+                _retry, req, attempt, contexts, features, mode, checked
+            )
     return await asyncio.to_thread(_retry, req, result, contexts, features, mode)
