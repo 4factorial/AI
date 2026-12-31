@@ -15,8 +15,9 @@ from app.reasoning.engine import (
     operation,
 )
 from app.reasoning.facts import compact
-from app.reasoning.linking import link
+from app.reasoning.linking import compound_evidence, link
 from app.reasoning.recovery import canonical, recover, season
+from app.reasoning.scope import clauses, scoped
 from app.retrieval.policy import SearchRequest, plan_for
 from app.retrieval.service import Retriever
 from app.retrieval.store import Evidence
@@ -132,17 +133,35 @@ async def reason(
         req = req.model_copy(
             update={"question": re.sub(r"학기\s*(?=한)", "학기·", req.question)}
         )
+    op = operation(compact(QUOTED.sub("", req.question)))
+    single = op in ("date", "number")
+    if linking != "off" and single:
+        pieces = clauses(base.question, one_target=len(names) == 1)
+        if len(pieces) > 1:
+            # Run before exact-title matching: a single match cannot satisfy
+            # the other clause, even when its title is quoted.
+            evidence = compound_evidence(pieces, list(candidates.values()))
+            return ReasonResult(
+                operation=op,
+                status="insufficient",
+                scope="targets" if names else "retrieved",
+                evidence=evidence,
+                candidate_ids=list(candidates),
+                unresolved_ids=[h.analysis_id for h in evidence],
+                link_method=linking if evidence else None,
+            )
     if not names:
         hits = list(initial)
         linked = False
-        if operation(compact(req.question)) in ("date", "number"):
-            # Avoid computing with an unrelated top hit for an ambiguous question.
-            hits = [h for h in hits if compact(h.title) in compact(req.question)]
-            if not hits and linking != "off":
-                hits = await link(
-                    retriever, base.question, list(candidates.values()), linking
-                )
+        if single:
+            if linking != "off":
+                hits = scoped(base.question, hits)
+            exact = [h for h in hits if compact(h.title) in compact(req.question)]
+            if not exact and linking != "off":
+                hits = await link(retriever, base.question, hits, linking)
                 linked = bool(hits)
+            else:
+                hits = exact
         result = await with_candidates(
             compute(req, hits, named=False, missing=[], features=features)
         )
@@ -176,10 +195,13 @@ async def reason(
             for hit in result.hits:
                 candidates.setdefault(hit.analysis_id, hit)
 
+    pool = list(candidates.values())
+    if single and linking != "off":
+        pool = scoped(base.question, pool)
     chosen = {}
     missing = []
     for name in names:
-        hit = resolve(name, list(candidates.values()), aliases)
+        hit = resolve(name, pool, aliases)
         if hit is None or hit.analysis_id in chosen:
             missing.append(name)
         else:

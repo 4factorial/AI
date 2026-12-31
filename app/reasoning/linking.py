@@ -9,6 +9,7 @@ from math import isfinite
 from app.config import LinkingMode
 from app.reasoning.facts import compact
 from app.reasoning.recovery import canonical
+from app.reasoning.scope import AGENCY, KIND, ROUND, YEAR, scoped
 from app.retrieval.service import Retriever
 from app.retrieval.store import Evidence
 
@@ -40,9 +41,7 @@ DIMENSIONS = (
     re.compile("학부생|대학원생"),
     re.compile("기초|심화"),
 )
-SPLIT = re.compile(r"[?？]\s*(?:또한?|그리고)?\s*|(?<!\d)[,，]")
 REQUEST = re.compile(r"(?:신청|접수|지원)?(?:마감|기한)|관련해서|기준으로|며칠")
-AGENCY = re.compile(r"^\s*\[([^]\n]{2,40})\]")
 
 
 def normalize(text: str) -> str:
@@ -56,7 +55,9 @@ def subject(text: str) -> str:
 
 
 def topic(text: str) -> str:
-    value = re.sub(r"20\d\d(?:학년도|년)?", "", subject(text))
+    text = ROUND.sub("", KIND.sub("", text))
+    text = YEAR.sub("", text)
+    value = re.sub(r"학년도|(?<![가-힣])년", "", subject(text))
     for pattern in DIMENSIONS[1:]:
         value = pattern.sub("", value)
     return value
@@ -128,14 +129,6 @@ def choose(
     eligible = [i for i, t in enumerate(titles) if compatible(q, t)]
     if not eligible:
         return None
-    agencies = [AGENCY.match(h.title) for h in hits]
-    explicit = [
-        i
-        for i, m in enumerate(agencies)
-        if m and normalize(m[1]) and normalize(m[1]) in q
-    ]
-    if explicit:
-        eligible = [i for i in eligible if i in explicit]
     counts = Counter(subjects[i] for i in eligible)
     query_parts = grams(topic(question))
     metadata = [
@@ -170,40 +163,38 @@ def choose(
     return hits[idx]
 
 
+def compound_evidence(pieces: list[str], hits: list[Evidence]) -> list[Evidence]:
+    """Retain distinct evidence without computing a single answer."""
+    if len(pieces) > 6:
+        return []
+    selected = {}
+    for piece in pieces:
+        allowed = scoped(piece, hits)
+        if not allowed:
+            continue
+        choice = choose(piece, allowed, "metadata", [], [])
+        if choice is None:
+            phrases = grams(topic(piece), 5)
+            matches = [
+                h
+                for h in allowed
+                if compatible(normalize(piece), normalize(h.title))
+                and phrases.intersection(grams(topic(h.title), 5))
+            ]
+            if len(matches) == 1:
+                choice = matches[0]
+        if choice is not None:
+            selected[choice.analysis_id] = choice
+    return list(selected.values()) if len(selected) > 1 else []
+
+
 async def link(
     retriever: Retriever, question: str, hits: list[Evidence], mode: LinkingMode
 ) -> list[Evidence]:
     if not hits or mode == "off" or len(topic(question)) < 2:
         return []
-    # Retain separate subjects for downstream use. Never calculate a single
-    # deadline for a question containing multiple independent requests.
-    if mode == "adaptive":
-        if re.search(r"말고|제외|빼고|아닌", question):
-            return []
-        pieces = [p.strip() for p in SPLIT.split(question) if p.strip()]
-        if len(pieces) > 6:
-            return []
-        if len(pieces) > 1:
-            selected = {}
-            for piece in pieces:
-                choice = choose(piece, hits, "metadata", [], [])
-                if choice is None:
-                    # Long clauses can dilute the title overlap. Keep a unique
-                    # phrase as evidence only when another subject also matches.
-                    phrases = grams(topic(piece), 5)
-                    matches = [
-                        h
-                        for h in hits
-                        if compatible(normalize(piece), normalize(h.title))
-                        and phrases.intersection(grams(topic(h.title), 5))
-                    ]
-                    if len(matches) == 1:
-                        choice = matches[0]
-                if choice is not None:
-                    selected[choice.analysis_id] = choice
-            if len(selected) > 1:
-                return list(selected.values())
-            return []
+    if mode == "adaptive" and re.search(r"말고|제외|빼고|아닌", question):
+        return []
     keywords = []
     logits = []
     if mode in ("adaptive", "keywords"):
