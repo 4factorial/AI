@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from contextvars import copy_context
-from datetime import datetime
+from datetime import date, datetime
 from math import isfinite
 from time import monotonic
 from typing import Literal
@@ -67,7 +67,9 @@ class Retriever:
                 self._expires = monotonic() + self.ttl
             return self._index
 
-    async def search(self, request: SearchRequest) -> SearchResponse:
+    async def search(
+        self, request: SearchRequest, *, today: date | None = None
+    ) -> SearchResponse:
         index = await self._keywords()
         vector = None
         if self.encoder is not None:
@@ -95,7 +97,9 @@ class Retriever:
         if info is not None:
             response.understanding = info
         if self.analyzer.mode in ("conditions", "multi") and info is not None:
-            hits = await asyncio.to_thread(_checked, info, hits)
+            hits = await asyncio.to_thread(
+                _checked, info, hits, today or datetime.now(KST).date()
+            )
             response.hits = _prioritize(hits, info)[: plan.limit]
         if self.mode == "off":
             return response
@@ -180,8 +184,7 @@ class Retriever:
         return max(plan.limit, depth)
 
 
-def _checked(info: QueryInfo, hits: list[Evidence]) -> list[Evidence]:
-    today = datetime.now(KST).date()
+def _checked(info: QueryInfo, hits: list[Evidence], today: date) -> list[Evidence]:
     return [
         h.model_copy(update={"condition_checks": check(info, h.title, h.body, today)})
         for h in hits

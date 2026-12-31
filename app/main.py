@@ -16,6 +16,8 @@ from app.analysis.notice import analyze_notice
 from app.config import Settings
 from app.db.pool import Database
 from app.providers import Encoder, LocalEncoder, RagService
+from app.reasoning.engine import ReasonRequest, ReasonResult
+from app.reasoning.service import reason
 from app.retrieval.policy import SearchRequest
 from app.retrieval.reranker import LocalReranker, Reranker
 from app.retrieval.service import InvalidQueryVector, Retriever, SearchResponse
@@ -131,6 +133,20 @@ def create_app(
             raise HTTPException(503, "database_not_configured")
         try:
             return await retriever.search(payload)
+        except InvalidQueryVector:
+            raise HTTPException(502, "invalid_embedding") from None
+        except Error:
+            raise HTTPException(503, "database_unavailable") from None
+
+    @router.post("/reason")
+    async def reason_from_notices(
+        request: Request, payload: ReasonRequest
+    ) -> ReasonResult:
+        retriever = getattr(request.app.state, "retriever", None)
+        if retriever is None:
+            raise HTTPException(503, "database_not_configured")
+        try:
+            return await reason(retriever, payload)
         except InvalidQueryVector:
             raise HTTPException(502, "invalid_embedding") from None
         except Error:
