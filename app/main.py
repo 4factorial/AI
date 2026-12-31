@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from secrets import compare_digest
@@ -11,6 +12,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg import Error
 from pydantic import ValidationError
 
+from app.analysis.notice import analyze_notice
 from app.config import Settings
 from app.db.pool import Database
 from app.providers import Encoder, LocalEncoder, RagService
@@ -114,9 +116,9 @@ def create_app(
 
     @router.post("/analyze")
     async def analyze(payload: NoticeText) -> NoticeAnalysis:
-        if rag is None:
-            raise HTTPException(503, "rag_not_configured")
-        return await rag.analyze(payload)
+        if rag is not None:
+            return await rag.analyze(payload)
+        return await asyncio.to_thread(analyze_notice, payload)
 
     @router.post("/embeddings")
     def embeddings(payload: EmbeddingRequest) -> EmbeddingResponse:
