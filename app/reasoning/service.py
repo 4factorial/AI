@@ -4,7 +4,7 @@ import asyncio
 import re
 from collections.abc import Sequence
 
-from app.config import RecoveryMode
+from app.config import LinkingMode, RecoveryMode
 from app.reasoning.engine import (
     MAX_TARGETS,
     QUOTED,
@@ -15,6 +15,7 @@ from app.reasoning.engine import (
     operation,
 )
 from app.reasoning.facts import compact
+from app.reasoning.linking import link
 from app.reasoning.recovery import canonical, recover, season
 from app.retrieval.policy import SearchRequest, plan_for
 from app.retrieval.service import Retriever
@@ -93,15 +94,22 @@ async def reason(
     *,
     initial: Sequence[Evidence] | None = None,
     recovery: RecoveryMode = "off",
+    linking: LinkingMode = "off",
 ) -> ReasonResult:
     base = SearchRequest(
         question=req.question, board=req.board, origin=req.origin, limit=req.limit
     )
     if initial is None:
         initial = (await retriever.search(base, today=req.today)).hits
-    elif req.board is not None:
-        # A caller may reuse results retrieved before the board was selected.
-        initial = [hit for hit in initial if hit.board == req.board]
+    else:
+        # Reused candidates must obey the same scope as a fresh search.
+        board = plan_for(base).board
+        initial = [
+            hit
+            for hit in initial
+            if (board is None or hit.board == board)
+            and (req.origin is None or hit.origin == req.origin)
+        ]
 
     candidates = {h.analysis_id: h for h in initial}
     original = set(candidates)
@@ -126,12 +134,21 @@ async def reason(
         )
     if not names:
         hits = list(initial)
+        linked = False
         if operation(compact(req.question)) in ("date", "number"):
             # Avoid computing with an unrelated top hit for an ambiguous question.
             hits = [h for h in hits if compact(h.title) in compact(req.question)]
-        return await with_candidates(
+            if not hits and linking != "off":
+                hits = await link(
+                    retriever, base.question, list(candidates.values()), linking
+                )
+                linked = bool(hits)
+        result = await with_candidates(
             compute(req, hits, named=False, missing=[], features=features)
         )
+        if linked:
+            result.link_method = linking
+        return result
     if len(names) > MAX_TARGETS or any(
         not 2 <= len(n) <= 120 or not re.search(r"[가-힣a-zA-Z0-9]", n) for n in names
     ):

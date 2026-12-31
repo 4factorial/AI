@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 from pydantic import Field, field_validator
 
 from app.analysis.dates import Point
+from app.config import LinkingMode
 from app.reasoning.facts import (
     MONEY,
     NUMBER,
@@ -62,6 +63,9 @@ class RecoverySource(Contract):
 
 
 class ReasonResult(Contract):
+    link_method: LinkingMode | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     recovery: list[RecoverySource] = Field(
         default_factory=list, exclude_if=lambda value: not value
     )
@@ -117,7 +121,7 @@ def operation(q: str) -> Operation:
     ):
         return "number"
     if re.search(
-        r"초과|잔여|남은인원|몇명남|줄여|총액|합계|총비용|총요금|몇학점남|총몇분|총얼마|얼마씩|총몇원",
+        r"(?:(?<!기)초과|초과(?!정))|잔여|남은인원|몇명남|줄여|총액|합계|총비용|총요금|몇학점남|총몇분|총얼마|얼마씩|총몇원",
         q,
     ):
         return "number"
