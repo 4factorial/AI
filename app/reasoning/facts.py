@@ -142,18 +142,24 @@ def availability_reference(
         raise Uncertain from exc
 
 
-APPLICATION = re.compile("신청|접수|등록|모집|지원기간")
-COURSE = re.compile("수업|강의|수학|교육|개강|종강")
+SCHEDULE = re.compile(
+    r"(신청|접수|등록|모집|지원|제출|수업|강의|수학|교육)(?:기간)?(?:의|이|을|가)?"
+    r"(?=시작|개시|마감|기한|시한|종료|끝|기간)"
+)
 OPENING = re.compile("시작|개강|개시")
 CLOSING = re.compile("마감|기한|시한|종료|종강|끝|지각")
 
 
 def _is_course(fragment: str, default: bool = False) -> bool:
+    # A topic such as "교육 프로그램" cannot override "지원 마감".
     if re.search("개강|종강", fragment):
         return True
-    if APPLICATION.search(fragment):
+    labels = SCHEDULE.findall(fragment)
+    if labels:
+        return labels[-1] in {"수업", "강의", "수학", "교육"}
+    if re.search("마감|기한|시한|지각", fragment):
         return False
-    return bool(COURSE.search(fragment)) or default
+    return default
 
 
 def _endpoint(
@@ -175,11 +181,22 @@ def _period_days(q: str, hit: Evidence, today: date) -> int | None:
     # inherits the left side's schedule ("수업 시작부터 종료까지").
     text = re.sub(r"양끝(?:을|은|도)?(?:제외|포함)?", "", q)
     bounds = re.search(r"(.+?)(?:부터|[~∼])(.+?)까지", text)
-    if bounds:
-        left, right = bounds.groups()
+    between = re.search(
+        r"(.+?(?:마감|기한|종강|종료|시작|개강)(?:일|날짜)?(?:다음날)?)(?:과|와)(.+?)사이",
+        text,
+    )
+    if bounds or between:
+        left, right = (bounds or between).groups()
+        if left.endswith(("오늘", "지금", "현재")):
+            # Relative to the caller's date, not an inclusive course duration.
+            return None
         start = _endpoint(left, hit, today)
         end = _endpoint(right, hit, today, default_course=_is_course(left))
-        excluded = int("다음날" in left) + int("전날" in right)
+        excluded = (
+            2
+            if between and not bounds
+            else int("다음날" in left) + int("전날" in right)
+        )
     elif "기간" in text and not (
         OPENING.search(text) or CLOSING.search(text) or "까지" in text
     ):

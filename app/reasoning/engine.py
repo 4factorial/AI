@@ -89,7 +89,8 @@ def operation(q: str) -> Operation:
     ):
         return "compare"
     if re.search(
-        r"(?:신청|접수|등록)(?:기간)?(?:시작|종료|개시)|(?:수업|강의)(?:시작|종료)", q
+        r"(?:신청|접수|등록|지원|모집|제출|수업|강의|교육|수학)(?:기간)?(?:시작|종료|개시)",
+        q,
     ) and re.search("며칠|몇일|몇분|몇시간|언제|몇시", q):
         return "date"
     if rule_route(q) == "list" or re.search(
@@ -106,7 +107,7 @@ def operation(q: str) -> Operation:
     ):
         return "number"
     if re.search(
-        r"마감|접수중|(?:신청|지원|접수)(?:가능|할수있)|기간.{0,12}며칠|시한|개강|종강|수업기간|강의기간|신청시작|접수시작",
+        r"마감|접수중|(?:신청|지원|접수)(?:가능|할수있)|기간.{0,12}며칠|시한|개강|종강|수업기간|강의기간|교육기간|신청시작|접수시작",
         q,
     ):
         return "date"
