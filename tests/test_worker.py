@@ -171,9 +171,19 @@ async def test_retry_rolls_back_batch(configured, monkeypatch):
 async def test_polling_recovers_from_disconnect(monkeypatch, capsys):
     monkeypatch.setenv("DATABASE_URL", "postgresql://localhost/db")
     monkeypatch.setenv("LOCAL_EMBEDDINGS", "true")
-    run = AsyncMock(
-        side_effect=[psycopg.OperationalError("secret"), asyncio.CancelledError()]
-    )
+
+    async def interrupt(*args, stats, **kwargs):
+        if run.await_count == 1:
+            stats.pending = 7
+            stats.selected = 6
+            stats.saved = 3
+            stats.stale = 1
+            stats.failed = 1
+            stats.retries = 2
+            raise psycopg.OperationalError("secret")
+        raise asyncio.CancelledError()
+
+    run = AsyncMock(side_effect=interrupt)
     monkeypatch.setattr(worker, "run_once", run)
     sleep = AsyncMock()
     monkeypatch.setattr(asyncio, "sleep", sleep)
@@ -181,7 +191,75 @@ async def test_polling_recovers_from_disconnect(monkeypatch, capsys):
         await worker.main(worker.parse_args(["--interval", "60"]))
     assert run.await_count == 2
     sleep.assert_awaited_once_with(60)
-    assert json.loads(capsys.readouterr().out) == {"error": "OperationalError"}
+    output = capsys.readouterr().out
+    assert "secret" not in output
+    first, second = map(json.loads, output.splitlines())
+    assert first["status"] == "interrupted"
+    assert first["error"] == "OperationalError"
+    assert first["seconds"] >= 0
+    keys = ("pending", "selected", "saved", "stale", "failed", "retries")
+    assert [first[k] for k in keys] == [7, 6, 3, 1, 1, 2]
+    assert second["error"] == "CancelledError"
+    assert all(second[k] == 0 for k in keys)
+
+
+@pytest.mark.integration
+async def test_interrupted_pass_preserves_commits_and_resumes(
+    configured, test_url, monkeypatch, capsys
+):
+    configured.local_embeddings = True
+    encoder = Mock()
+    encoder.encode.return_value = [X]
+    original = worker.Repository.put_embedding
+
+    async def interrupted(repo, chunk, vector):
+        saved = await original(repo, chunk, vector)
+        if chunk.notice_id == "b":
+            # The second INSERT ran, but its transaction hasn't committed.
+            raise psycopg.OperationalError("private " + test_url)
+        return saved
+
+    monkeypatch.setattr(worker, "Settings", lambda: configured)
+    monkeypatch.setattr(worker, "LocalEncoder", lambda settings: encoder)
+    with monkeypatch.context() as m:
+        m.setattr(worker.Repository, "put_embedding", interrupted)
+        assert await worker.main(worker.parse_args(["--batch-size", "1"])) == 1
+    output = capsys.readouterr().out
+    assert "private" not in output and test_url not in output
+    result = json.loads(output)
+    assert result["status"] == "interrupted"
+    assert result["error"] == "OperationalError"
+    assert result["pending"] == result["selected"] == 2
+    assert result["saved"] == 1 and result["failed"] == 0
+    assert not result["dry_run"]
+    with psycopg.connect(test_url) as db:
+        assert db.execute("SELECT notice_id FROM crawl.embeddings").fetchall() == [
+            ("a",)
+        ]
+    assert await worker.main(worker.parse_args([])) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["pending"] == resumed["saved"] == 1
+    assert "error" not in resumed
+    assert (await worker.run_once(configured, None, dry_run=True)).pending == 0
+
+
+@pytest.mark.parametrize("error", [RuntimeError, psycopg.OperationalError])
+async def test_preview_failure_keeps_stats_and_redacts_message(
+    error, monkeypatch, capsys
+):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://localhost/db")
+
+    async def fail(*args, stats, **kwargs):
+        stats.retries = 2
+        raise error("private details")
+
+    monkeypatch.setattr(worker, "run_once", fail)
+    assert await worker.main(worker.parse_args(["--dry-run"])) == 1
+    output = capsys.readouterr().out
+    assert "private" not in output
+    result = json.loads(output)
+    assert result["dry_run"] and result["retries"] == 2
+    assert result["error"] == error.__name__
 
 
 @pytest.mark.integration

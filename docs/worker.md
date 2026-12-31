@@ -48,3 +48,5 @@ LOCAL_EMBEDDINGS=true uv run --locked --group local python -m app.worker --inter
 한 회차가 끝나면 JSON 한 줄을 출력한다. pending은 시작 시 미처리 수, selected는 시도한 수(dry-run은 예상 수), saved는 커밋된 수, stale은 원문 변경·삭제 등으로 건너뛴 수다. failed는 실패 수, retries는 재시도 횟수, seconds는 소요 시간이다. busy가 true이면 다른 Worker가 실행 중이라 조회와 저장을 건너뛰었다.
 
 단발 실행의 종료 코드는 정상 또는 잠금 경합 시 0, 처리 실패 시 1, CLI 설정 오류나 필수 설정 누락 시 2다. DB 연결이 끊기면 정기 실행은 다음 회차에 새 세션으로 다시 시도한다.
+
+회차 도중 예외나 취소를 감지하면 같은 통계에 `"status": "interrupted"`와 `error`를 추가해 즉시 출력한다. 오류 종류만 기록한다. `saved`에는 커밋을 확인한 배치만 포함한다. 처리 중이던 항목은 `selected`에 포함되지만 저장 또는 실패 여부가 확정되지 않아 합계가 다를 수 있다. 다음 회차에는 통계를 초기화하고 DB에서 미처리 대상을 다시 조회한다. 이 통계는 표준 출력에 남기며, 프로세스 강제 종료나 전원 차단 시에는 출력이 보장되지 않는다.

@@ -96,6 +96,7 @@ async def run_once(
     limit: int | None = None,
     batch_size: int = 32,
     retries: int = 2,
+    stats: Stats | None = None,
 ) -> Stats:
     if not settings.database_url:
         raise ValueError("DATABASE_URL required")
@@ -106,7 +107,8 @@ async def run_once(
     ):
         raise ValueError("Invalid worker limits")
 
-    stats = Stats()
+    if stats is None:
+        stats = Stats()
     timeout = settings.database_timeout_seconds
 
     # A private session owns the advisory lock. Closing it releases the lock,
@@ -182,6 +184,19 @@ def parse_args(argv=None):
     return args
 
 
+def report(
+    stats: Stats, dry_run: bool, start: float, error: BaseException | None = None
+):
+    result = {
+        **asdict(stats),
+        "dry_run": dry_run,
+        "seconds": round(perf_counter() - start, 3),
+    }
+    if error is not None:
+        result.update(status="interrupted", error=type(error).__name__)
+    print(json.dumps(result), flush=True)
+
+
 async def main(args):
     try:
         settings = Settings()
@@ -193,6 +208,8 @@ async def main(args):
             return 2
         encoder = None if args.dry_run else LocalEncoder(settings)
         while True:
+            # Keep ownership of this pass's counters even if run_once raises.
+            stats = Stats()
             start = perf_counter()
             try:
                 stats = await run_once(
@@ -202,24 +219,21 @@ async def main(args):
                     limit=args.limit,
                     batch_size=args.batch_size,
                     retries=args.retries,
+                    stats=stats,
                 )
-            except psycopg.OperationalError as exc:
-                if args.interval is None:
-                    raise
-                # Reconnect and reacquire the session lock on the next pass.
-                print(json.dumps({"error": type(exc).__name__}), flush=True)
+            except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+                report(stats, args.dry_run, start, exc)
+                raise
+            except Exception as exc:  # noqa: BLE001 - report type only, never raw messages
+                report(stats, args.dry_run, start, exc)
+                if args.interval is None or not isinstance(
+                    exc, psycopg.OperationalError
+                ):
+                    return 1
+                # Reconnect with fresh counters and reacquire the lock next pass.
                 await asyncio.sleep(args.interval)
                 continue
-            print(
-                json.dumps(
-                    dict(
-                        **asdict(stats),
-                        dry_run=args.dry_run,
-                        seconds=round(perf_counter() - start, 3),
-                    )
-                ),
-                flush=True,
-            )
+            report(stats, args.dry_run, start)
             if args.interval is None:
                 return int(stats.failed > 0)
             await asyncio.sleep(args.interval)
