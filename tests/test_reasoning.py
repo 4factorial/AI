@@ -698,3 +698,52 @@ async def test_countdown_and_between_schedules(q, expected):
         ],
     )
     assert (r.status, r.value, r.unit) == ("computed", expected, "일")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "subject,expected",
+    [("수업", 6), ("강의", 6), ("교육", 6), ("신청", 11), ("교육 프로그램 지원", 11)],
+)
+async def test_duration_with_intervening_words(subject, expected):
+    body = "신청 기간: 2027-03-10 ~ 2027-03-20\n수업 기간: 2027-04-01 ~ 2027-04-06"
+    for qualifier in ["", "전체", "의 전체", "총", "실제 진행"]:
+        result = await solve(f"{subject} {qualifier} 기간은 총 며칠?", body)
+        assert (result.value, result.unit) == (expected, "일")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "expression,default",
+    [
+        ("신청 마감일과 개강일 사이", 11),
+        ("신청 마감부터 개강까지", 13),
+        ("신청 마감 날짜와 개강 날짜 사이", 11),
+    ],
+)
+async def test_explicit_inclusion_overrides_between_default(expression, default):
+    body = "신청 기간: 2027-03-10 ~ 2027-03-20\n수업 기간: 2027-04-01 ~ 2027-04-06"
+    for rule, count in [
+        ("", default),
+        ("양끝을 포함해", 13),
+        ("양끝 포함", 13),
+        ("양끝 제외", 11),
+    ]:
+        result = await solve(f"{expression} {rule} 며칠?", body)
+        assert result.value == count
+
+
+@pytest.mark.anyio
+async def test_ambiguous_inclusion_does_not_compute():
+    assert (
+        await solve(
+            "수업 기간은 양끝 포함 또는 양끝 제외 며칠?",
+            "수업 기간: 2027-04-01 ~ 2027-04-06",
+        )
+    ).status == "insufficient"
+
+
+@pytest.mark.anyio
+async def test_explicit_count_from_today():
+    assert (await solve("오늘부터 신청 마감까지 양끝 포함 며칠?")).value == 2
+    assert (await solve("오늘부터 신청 마감까지 양끝 제외 며칠?")).value == 0
