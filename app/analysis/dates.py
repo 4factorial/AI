@@ -105,17 +105,38 @@ EXTENSION = re.compile(
 )
 
 
-def updated_deadline(old: Point, tail: str) -> Point:
+def _check_closing_tail(tail: str) -> None:
+    """Do not select a date if its own field still offers alternatives."""
+    if NEXT_SECTION.match(tail):
+        return
+    rest = tail.removeprefix("까지").lstrip(".,/·;:([※")
+    if (
+        re.match(
+            r"또는|혹은|및(?=\d)|아니면|미정|변경예정|or(?=\d)", rest, re.IGNORECASE
+        )
+        or DASH.match(rest)
+        or DAY.match(rest)
+        or SHORT_DAY.match(rest)
+        or CLOCK.match(rest)
+    ):
+        raise ValueError("ambiguous closing date")
+
+
+def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
     """Only an explicit, later replacement can supersede a deadline."""
     if AMENDMENT.match(tail):
         raise ValueError("ambiguous amendment")
     marker = EXTENSION.match(tail)
     if not marker:
+        if strict:
+            _check_closing_tail(tail)
         return old
     value = tail[marker.end() :]
     if not DAY.match(value) and not SHORT_DAY.match(value):
         raise ValueError("missing extension date")
     new, remaining = point(value, old.at.date(), old)
+    if strict:
+        _check_closing_tail(remaining)
     if new.at.date() < old.at.date() or (
         new.at.date() == old.at.date()
         and not (new.timed and old.timed and new.at > old.at)
@@ -129,7 +150,9 @@ def updated_deadline(old: Point, tail: str) -> Point:
     return new
 
 
-def parse_window(label: str, value: str, posted: date) -> Window:
+def parse_window(
+    label: str, value: str, posted: date, *, strict: bool = False
+) -> Window:
     raw = PREFIX.sub("", value, count=1)
     if not DAY.match(raw):
         return EMPTY
@@ -151,7 +174,7 @@ def parse_window(label: str, value: str, posted: date) -> Window:
                 True,
             )
             end = closing
-        end = updated_deadline(end, rest)
+        end = updated_deadline(end, rest, strict=strict)
         if end.at.date() < start.at.date() or (
             start.timed and end.timed and end.at < start.at
         ):
@@ -174,7 +197,7 @@ def parse_window(label: str, value: str, posted: date) -> Window:
         and not re.search("[~∼～]", value[:3])
     ):
         return EMPTY
-    return None, updated_deadline(start, tail)
+    return None, updated_deadline(start, tail, strict=strict)
 
 
 def resolve(points: set[Point]) -> Point | None:

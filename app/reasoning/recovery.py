@@ -5,8 +5,8 @@ import re
 from collections.abc import Sequence
 from datetime import date
 
-from app.analysis.dates import DASH, DAY, parse_window, point
 from app.analysis.dates import compact as date_text
+from app.analysis.dates import parse_window
 from app.analysis.notice import CONTACT
 from app.config import RecoveryMode
 from app.reasoning.context import Context, Passage, adjacent, read_context
@@ -287,23 +287,10 @@ def _recommendation_body(
                 return "", []
             try:
                 posted = date(int(field[:4]), 1, 1)
-                first, tail = point(field, posted)
-                _, end = parse_window("마감", field, posted)
+                _, end = parse_window("마감", field, posted, strict=True)
             except ValueError:
                 return "", []
-            if end is None or (
-                end == first
-                and (
-                    DAY.match(tail.lstrip(".,/또는및"))
-                    or re.match("미정|변경예정", tail)
-                    or (
-                        DASH.match(tail)
-                        and not re.match(
-                            r"(?:오전|오후|\d)", DASH.sub("", tail, count=1)
-                        )
-                    )
-                )
-            ):
+            if end is None:
                 return "", []
             values.add(end)
             if len(values) > 1:
