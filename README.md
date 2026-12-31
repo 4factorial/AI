@@ -68,6 +68,10 @@ RERANKER_MODE=fixed RERANKER_CANDIDATES=20 uv run --locked --group local uvicorn
 
 `EVIDENCE_RECOVERY=adaptive`로 실행하면 공지의 날짜·시각이나 계산 근거가 부족할 때 인접 청크, 원문, 첨부파일을 확인한다. 기본값은 `off`다. [검색 범위와 출처 추적, 1,200문항 평가](docs/evidence-recovery.md)를 참고한다.
 
+### 질문과 계산 대상 연결
+
+`ENTITY_LINKING=adaptive`를 설정하면 제목을 생략한 날짜·숫자 질문에서 검색 후보를 비교해 계산할 공지를 찾는다. 기본값은 `off`다. [실행 설정과 1,600문항 비교 결과](docs/entity-linking.md)를 참고한다.
+
 ## 자동 임베딩 Worker
 
 [Worker 실행 문서](docs/worker.md)를 참고한다. DATABASE_URL을 설정하고 아래 명령으로 먼저 대상 수를 확인한다.
