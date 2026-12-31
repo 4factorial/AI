@@ -110,7 +110,7 @@ async def test_units(q, body, value, unit):
         ("지원금 총액", "월 지원금: 2만원\n월 지원금: 5만원\n지원 기간: 4개월"),
         ("장학금 총액", "월 장학금: 10만원"),
         ("총 몇 분?", "활동 시간: 3시간 99분"),
-        ("1.5시간 총 비용", "시간당 요금: 8천원"),
+        ("1.5시간 10분 총 비용", "시간당 요금: 8천원"),
         ("남은 인원", "정원: 20명\n참가비: 10만원"),
     ],
 )
@@ -391,3 +391,195 @@ async def test_multiple_opening_day_ties():
 async def test_invalid_time_filter_is_unresolved():
     result = await solve("마감 시각이 25:30인 곳 목록")
     assert result.status == "partial" and result.unresolved_ids == [1]
+
+
+@pytest.mark.anyio
+async def test_open_filter_composes_with_grades():
+    req = ReasonRequest(question="2학년이 신청 가능한 프로그램 목록", today=TODAY)
+    target = "신청 대상: 1~3학년 재학생\n"
+    result = await reason(
+        Mock(),
+        req,
+        initial=[
+            hit(target + "신청 기간: 2028-02-01 ~ 2028-02-20"),
+            hit(target + WINDOW, n=2),
+            hit(target + "신청 기간: 미정", n=3),
+            hit("신청 대상: 4학년\n" + WINDOW, n=4),
+        ],
+    )
+    assert result.selected_ids == [2]
+    assert result.unresolved_ids == [3] and result.status == "partial"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "q,body,expected",
+    [
+        (
+            "1인당 지원금은 얼마씩 받게 돼?",
+            "1인당 지원금: 5,000원\n선발 인원: 15명",
+            5000,
+        ),
+        ("한 명당 지원금은 얼마야?", "1인당 지원금: 2만원", 20000),
+        ("전체 지원금 총액은?", "1인당 지원금: 5,000원\n선발 인원: 15명", 75000),
+        ("월 장학금 얼마씩 받아?", "월 장학금: 8만원\n지급 기간: 3개월", 80000),
+        ("장학금 총액은?", "월 장학금: 8만원\n지급 기간: 3개월", 240000),
+        ("1인당 지원금은 얼마야?", "월 지원금: 8만원\n지급 기간: 3개월", None),
+        ("전체 지원금 총액은?", "1인당 지원금: 5만원", None),
+    ],
+)
+async def test_payment_scope(q, body, expected):
+    r = await solve(q, body)
+    assert r.value == expected
+    assert r.status == ("computed" if expected is not None else "insufficient")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "duration,expected",
+    [
+        ("3시간 30분", 28000),
+        ("1.5시간", 12000),
+        ("90분", 12000),
+        ("2시간", 16000),
+        ("3시간 60분", None),
+        ("1.5시간 30분", None),
+        ("1시간 30분 10초", None),
+        ("1시간 반", None),
+        ("-3시간", None),
+        ("1분", None),
+        ("1시간 또는 2시간", None),
+    ],
+)
+async def test_complete_duration(duration, expected):
+    r = await solve(duration + " 이용하면 총 비용은?", "시간당 요금: 8,000원")
+    assert r.value == expected
+    assert r.status == ("computed" if expected is not None else "insufficient")
+
+
+@pytest.mark.anyio
+async def test_unhandled_billing_rule_does_not_assume_prorating():
+    r = await solve("1시간 30분 총 요금", "시간당 요금: 8천원\n1시간 단위 올림 과금")
+    assert r.status == "insufficient"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "anchor,days",
+    [
+        ("신청 시작", 9),
+        ("접수 시작", 9),
+        ("신청 마감", 19),
+        ("개강", 21),
+        ("종강", 25),
+    ],
+)
+async def test_countdown_uses_requested_endpoint(anchor, days):
+    req = ReasonRequest(
+        question=anchor + "까지 며칠 남았어?", targets=["초록 캠프"], today="2027-03-01"
+    )
+    evidence = hit(
+        "신청 기간: 2027-03-10 ~ 2027-03-20\n수업 기간: 2027-03-22 ~ 2027-03-26"
+    )
+    r = await reason(Mock(), req, initial=[evidence])
+    assert (r.value, r.unit) == (days, "일")
+
+
+@pytest.mark.anyio
+async def test_start_time_countdown():
+    r = await solve(
+        "접수 시작까지 몇 분 남았어?",
+        "신청 기간: 2028-02-29 14:00 ~ 2028-03-02 16:00",
+        at="13:20",
+    )
+    assert (r.value, r.unit) == (40, "분")
+    assert (
+        await solve("신청 시작까지 며칠?", "신청 마감: 2028-03-01")
+    ).status == "insufficient"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "q",
+    ["수업 기간 차이는 며칠이야?", "강의 기간이 며칠 차이나?", "두 수업의 일수 차이"],
+)
+async def test_compare_inclusive_course_lengths(q):
+    req = ReasonRequest(question=q, targets=["초록 캠프", "나무 교실"], today=TODAY)
+    r = await reason(
+        Mock(),
+        req,
+        initial=[
+            hit("수업 기간: 2028-03-01 ~ 2028-03-10"),
+            hit("강의 기간: 2028-06-01 ~ 2028-06-15", "나무 교실", 2),
+        ],
+    )
+    assert (r.value, r.unit) == (5, "일")
+    assert r.operands == {1: 10, 2: 15}
+
+
+@pytest.mark.anyio
+async def test_unresolved_candidates_are_preserved_but_not_cited():
+    req = ReasonRequest(
+        question="마감일 비교", targets=["초록 캠프", "여름"], today=TODAY
+    )
+    one = hit()
+    a = hit(title="여름 학교", n=2)
+    b = hit(title="여름 행사", n=3)
+    svc = Mock(search=AsyncMock(return_value=Mock(hits=[one, b, a, b])))
+    r = await reason(svc, req, initial=[one])
+    assert r.candidate_ids == [1, 3, 2] and r.added_ids == [3, 2]
+    assert r.evidence == [one] and r.missing == ["여름"]
+    assert not r.selected_ids and r.status == "insufficient"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "q,value",
+    [
+        ("내일 신청 가능해?", "closed"),
+        ("모레 접수 가능해?", "closed"),
+        ("어제 신청 가능해?", None),
+        ("어제 오전 10시에 신청 가능해?", "open"),
+        ("어제 8시에 신청 가능해?", "upcoming"),
+        ("어제 25시에 신청 가능해?", None),
+        ("어제와 내일 신청 가능해?", None),
+    ],
+)
+async def test_availability_relative_to_requested_day(q, value):
+    r = await solve(q, "신청 기간: 2028-02-28 09:00 ~ 2028-02-29 17:00", at="12:00")
+    assert r.value == value
+    assert r.status == ("insufficient" if value is None else "computed")
+
+
+@pytest.mark.anyio
+async def test_relative_list_across_year():
+    req = ReasonRequest(
+        question="내일 오후 5시 신청 가능한 행사 목록", today="2027-12-31", at="12:00"
+    )
+    result = await reason(
+        Mock(),
+        req,
+        initial=[
+            hit("접수 기간: 2027-12-30 ~ 2027-12-31"),
+            hit("접수 기간: 2028-01-01 13:00 ~ 2028-01-01 17:00", n=2),
+        ],
+    )
+    assert result.selected_ids == [2]
+
+
+@pytest.mark.anyio
+async def test_course_duration_takes_precedence_over_mentioned_endpoints():
+    req = ReasonRequest(
+        question="수업 시작부터 끝까지 더 긴 과정은? 일수를 비교해줘.",
+        targets=["한빛 연수", "달빛 연수"],
+        today=TODAY,
+    )
+    r = await reason(
+        Mock(),
+        req,
+        initial=[
+            hit("수업 기간: 2028-04-01 ~ 2028-04-22", "한빛 연수", 1),
+            hit("수업 기간: 2028-04-01 ~ 2028-04-26", "달빛 연수", 2),
+        ],
+    )
+    assert (r.selected_ids, r.operands, r.unit) == ([2], {1: 22, 2: 26}, "일")
