@@ -313,3 +313,46 @@ async def test_required_round_cannot_be_inferred_from_generic_title(marker):
         question=f"별빛 천체 관측 {marker} 마감까지 며칠?",
     )
     assert r.status == "insufficient" and not r.evidence
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["metadata", "adaptive"])
+@pytest.mark.parametrize("quoted", [True, False])
+async def test_calculation_clock_is_not_notice_year(mode, quoted):
+    title = "2028학년도 별빛 천체 관측"
+    a = notice(1, title if quoted else title + " 참가자 모집").model_copy(
+        update={"body": "신청 마감: 2028-01-01 09:00"}
+    )
+    name = f"「{title}」" if quoted else title
+    r = await ask([a], mode, f"{name} 신청 마감까지 2027-12-31 09:00 기준 몇 분?")
+    assert r.status == "computed" and r.value == 1440 and r.unit == "분"
+    assert r.selected_ids == [1]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("title", "question"),
+    [
+        ("별빛, 천체 관측", "「별빛, 천체 관측」 신청 마감까지 며칠?"),
+        ("별빛 천체 관측", "「별빛 천체 관측」, 신청 마감까지 며칠?"),
+        ("별빛 천체 관측", "별빛 천체 관측, 신청 마감까지 며칠?"),
+        ("별빛 천체 관측", "「별빛 천체 관측」 신청 마감까지, 며칠 남았어?"),
+        ("별빛, 천체 관측", "“별빛, 천체 관측”, 접수 마감까지 며칠?"),
+        ("별빛, 천체 관측", '"별빛, 천체 관측" 신청 마감까지 며칠?'),
+        ("별빛 신청 및 접수", "「별빛 신청 및 접수」 마감까지 며칠?"),
+    ],
+)
+async def test_punctuation_does_not_split_one_subject(title, question):
+    r = await ask([notice(1, title)], question=question)
+    assert r.value == 1 and r.selected_ids == [1]
+
+
+@pytest.mark.anyio
+async def test_comma_between_two_requests_remains_a_boundary():
+    a, b = notice(1, "별빛 천체 관측"), notice(2, "우주 비행 훈련")
+    r = await ask(
+        [a, b],
+        question="「별빛 천체 관측」 신청 마감까지 며칠, 「우주 비행 훈련」 마감까지 며칠?",
+    )
+    assert r.status == "insufficient" and not r.selected_ids
+    assert r.evidence == [a, b]
