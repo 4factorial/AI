@@ -26,7 +26,9 @@ DASH = re.compile(r"(?:부터)?(?:[~∼～–—-]|부터)")
 PREFIX = re.compile(
     r"^[)\]]?(?:은|는|이|가)?(?:[:：·▶○-])?(?:연장|변경후|온라인)?[:：~∼～]?"
 )
-END_ONLY = re.compile(r"(?:까지)?(?:신청|접수|제출|지원)?마감(?:일|입니다|$|[.。])")
+END_ONLY = re.compile(
+    r"(?:까지)?(?:신청|접수|제출|지원)?마감(?:일|입니다|$|[.。]|(?=[(]))"
+)
 
 
 # A single missing year is resolved against the posting, not the system clock.
@@ -89,6 +91,44 @@ def point(s: str, posted: date, first: Point | None = None) -> tuple[Point, str]
 AMENDMENT = re.compile(r"^(?:까지)?(?:→|=>|->|변경후|에서\d|[(]?(?:연장|변경|정정)전)")
 
 
+ADMIN_PREFIX = re.compile(
+    r"(?:추천|공문|서류보완|선발자|합격자|상담|취소|변경)"
+    r"(?:대상자|서류|명단|공문|대학|서|자|[()·:/])*$"
+)
+NEXT_SECTION = re.compile(
+    r"^(?:까지)?[,/·;]*(?:(?:행사|교육|강의|수업|발표|면접|심사|시험|납부|발대식|선발|결과|합격자|합격)"
+    r"|(?:소속|각)?대학|추천|공문|신청방법|접수방법|문의|장소|대상|유의사항)"
+)
+EXTENSION = re.compile(
+    r"^(?:까지)?[,./※]*(?:[(\[])?(?:기한|기간|마감일)?(?:연장(?:후|기한|마감)?[:：]?|"
+    r"(?=\d[^()\]]{0,32}?(?:까지|로|로서)연장))"
+)
+
+
+def updated_deadline(old: Point, tail: str) -> Point:
+    """Only an explicit, later replacement can supersede a deadline."""
+    if AMENDMENT.match(tail):
+        raise ValueError("ambiguous amendment")
+    marker = EXTENSION.match(tail)
+    if not marker:
+        return old
+    value = tail[marker.end() :]
+    if not DAY.match(value) and not SHORT_DAY.match(value):
+        raise ValueError("missing extension date")
+    new, remaining = point(value, old.at.date(), old)
+    if new.at.date() < old.at.date() or (
+        new.at.date() == old.at.date()
+        and not (new.timed and old.timed and new.at > old.at)
+    ):
+        raise ValueError("extension must be later")
+    if not NEXT_SECTION.match(remaining) and (
+        DAY.search(remaining.split(")", 1)[0][:32])
+        or re.search(r"예정|검토|미정|취소|불가", remaining[:12])
+    ):
+        raise ValueError("ambiguous extension")
+    return new
+
+
 def parse_window(label: str, value: str, posted: date) -> Window:
     raw = PREFIX.sub("", value, count=1)
     if not DAY.match(raw):
@@ -111,13 +151,17 @@ def parse_window(label: str, value: str, posted: date) -> Window:
                 True,
             )
             end = closing
-        if AMENDMENT.match(rest):
-            raise ValueError("ambiguous amendment")
+        end = updated_deadline(end, rest)
         if end.at.date() < start.at.date() or (
             start.timed and end.timed and end.at < start.at
         ):
             raise ValueError("reverse range")
-        if re.match(r"[,/]|및\d|[~∼～]\d", rest) and DAY.search(rest[:16]):
+        if (
+            not NEXT_SECTION.match(rest)
+            and re.match(r"[,/]|및\d|[~∼～]\d", rest)
+            and DAY.search(rest[:16])
+            and not EXTENSION.match(rest)
+        ):
             raise ValueError("multiple ranges")
         return start, end
     if tail.startswith(("부터", "~", "∼", "～")) and DAY.search(tail[1:18]):
@@ -130,7 +174,7 @@ def parse_window(label: str, value: str, posted: date) -> Window:
         and not re.search("[~∼～]", value[:3])
     ):
         return EMPTY
-    return None, start
+    return None, updated_deadline(start, tail)
 
 
 def resolve(points: set[Point]) -> Point | None:
@@ -152,10 +196,7 @@ def application_window(
     try:
         for m in LABEL.finditer(s):
             before = s[max(0, m.start() - 20) : m.start()]
-            if re.search(
-                r"(?:추천|공문|대학추천|서류보완|선발자|합격자|상담|취소|변경)(?:서류|서|자|대학|명단|대상자)?$",
-                before,
-            ):
+            if ADMIN_PREFIX.search(before):
                 continue
             if not course_registration and re.search(
                 r"수강(?:[(]장바구니[)])?$", before
@@ -175,8 +216,8 @@ def application_window(
                 if "마감" not in tail or re.search(r"\d$", before):
                     continue
                 end, rest = point(s[m.start() : m.end() + 30], posted)
-                if END_ONLY.match(rest):
-                    ends.add(end)
+                if marker := END_ONLY.match(rest):
+                    ends.add(updated_deadline(end, rest[marker.end() :]))
         if not starts and not ends:
             return None
         start, end = resolve(starts), resolve(ends)

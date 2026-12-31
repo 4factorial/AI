@@ -22,10 +22,10 @@ CATEGORIES = (
     ("학사", r"복학|휴학|졸업|전공|성적|학적|재입학|졸업인증"),
 )
 TARGET = (
-    r"(?:(?:신청|지원|참가|참여|모집|접수|조사|교육|수강)\s*)?(?:대상자?|자격|요건)"
+    r"(?:(?:신청|지원|참가|참여|모집|접수|조사|교육|수강)\s*)?(?:대상자|대상|자격|요건)"
 )
 METHOD = r"(?:신청|접수|제출|지원|참가|참여|등록)\s*(?:방법|절차|경로|방식)"
-STOP = r"문의(?:처|사항)?|제출서류|선발기준|유의사항|장소|모집인원|지원금액|신청기간|접수기간|신청기한|지원기간|신청마감|교육기간|행사일시|수업기간|신청일시|제출기한|일시|주제|내용"
+STOP = r"진행방식|학점인정|지원사항|모집일정|접수마감|지원기한|신청시작|문의(?:처|사항)?|제출서류|선발기준|유의사항|장소|모집인원|지원금액|신청기간|접수기간|신청기한|지원기간|신청마감|교육기간|행사일시|수업기간|신청일시|제출기한|일시|주제|내용"
 
 
 def spaced(pattern: str) -> str:
@@ -40,8 +40,33 @@ BREAK = re.compile(
 )
 TRIM = " \t\r\n:：-·□○❍▶■▪●•◦|"
 SKIP = re.compile(
-    r"^(?:및|문의|선발절차|관련|별도|미정|추후|확인불가|없음|첨부|붙임|공고문|아래참조|상세내용|에해당|입니다|자는|은?다음)"
+    r"^(?:및|문의|선발절차|관련|미정|추후|확인불가|없음|공고문|아래참조|상세내용|에해당|입니다|자는|은?다음)"
 )
+
+
+REFERENCE = re.compile(
+    r"^(?:첨부|붙임|별도)(?:파일|문서|양식|신청서|자료|안내문|공고문|서식|페이지|링크|\d)*"
+    r"(?:을|를)?(?:참고|참조|확인|안내|공지|예정|바람|하세요|함|[.])*$"
+)
+FIELD_SEPARATOR = TRIM + "는은)]"
+
+
+def is_boundary(value: str, heading: re.Match[str], field: str) -> bool:
+    after = value[heading.end() :]
+    if after.lstrip().startswith((":", "：")):
+        return True
+    # "신청 및 제출 서류 업로드" is an instruction, not a new section.
+    if heading.lastgroup == field or compact(heading[0]) in {
+        "제출서류",
+        "내용",
+        "대상",
+        "자격",
+        "요건",
+    }:
+        return False
+    if heading.start() and value[heading.start() - 1] not in " \t/|,;":
+        return False
+    return bool(after) and after[0] in FIELD_SEPARATOR
 
 
 CONTACT = re.compile(
@@ -60,11 +85,21 @@ def fields(text: str) -> dict[str, str]:
         key = m.lastgroup
         if key == "stop" or key in output:
             continue
-        before = compact(text[max(0, m.start() - 10) : m.start()])
-        if before.endswith(("제외", "제한", "비", "선발제외", "제외되는", "평가")):
+        before = compact(text[max(0, m.start() - 10) : m.start()].split("\n")[-1])
+        if key == "target" and before.endswith(
+            ("제외", "제한", "비", "선발제외", "제외되는", "평가")
+        ):
             continue
         part = text[m.end() : m.end() + 512]
-        if not part or part[0] not in TRIM + "는은)]":
+        if not part or part[0] not in FIELD_SEPARATOR:
+            continue
+        # Bare 대상 also occurs in award tables and prose. Require a delimiter
+        # for that short label unless it starts a line.
+        if (
+            compact(m[0]) in {"대상", "대상자", "자격", "요건"}
+            and before
+            and not part.lstrip(" \t").startswith((":", ")", "]", "\n"))
+        ):
             continue
         value = part.lstrip(TRIM + ")]")
         if value.startswith(("은 ", "는 ")):
@@ -72,13 +107,21 @@ def fields(text: str) -> dict[str, str]:
 
         value = BREAK.split(value, maxsplit=1)[0]
         for heading in HEADING.finditer(value):
-            if re.match(r"\s*[:：]", value[heading.end() :]):
+            if is_boundary(value, heading, key):
                 value = value[: heading.start()]
                 break
         value = " ".join(value.strip(TRIM).removesuffix(" /").split())
+        if key == "target" and re.search(
+            r"학번명단|최우수상|^기간방법", compact(value)
+        ):
+            continue
         if key == "method" and not METHOD_HINT.search(value):
             continue
-        if not 2 <= len(value) <= 350 or SKIP.match(compact(value)):
+        if (
+            not 2 <= len(value) <= 350
+            or SKIP.match(compact(value))
+            or REFERENCE.fullmatch(compact(value))
+        ):
             continue
         output[key] = CONTACT.sub("[비공개]", value)
     return output
