@@ -369,3 +369,17 @@ def test_schedule_word_inside_condition(value):
 )
 def test_polite_reference_does_not_override_attachment(value):
     assert analyze(f"신청대상: {value}", "신청대상: 재학생").target == "재학생"
+
+
+@pytest.mark.parametrize(
+    "award", ["1팀 (상금 100만원)", "1명", "300만원", "총장상 및 상장"]
+)
+def test_award_is_not_a_listed_applicant(award):
+    text = f"시상 내역\n1. 대상 {award}"
+    assert analyze(text).target is None
+    assert analyze(text + "\n신청대상: 재학생").target == "재학생"
+    assert analyze(text, "지원 대상: 대학원생").target == "대학원생"
+
+
+def test_specific_target_precedes_generic_heading():
+    assert analyze("○ 대상 외부인\n신청대상: 본교 학생").target == "본교 학생"

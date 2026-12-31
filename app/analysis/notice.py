@@ -91,8 +91,15 @@ METHOD_HINT = re.compile(
 )
 
 
+AWARD = re.compile(
+    r"상금|상장|시상|우수상|장려상|수상작|부상으로|(?:문화)?상품권"
+    r"|^[([]*\d[\d,]*(?:팀|명|인|작품|편|점|건|개팀|개작품|만?원)(?![가-힣])"
+)
+
+
 def fields(text: str) -> dict[str, str]:
     output = {}
+    generic_target = None
     for m in HEADING.finditer(text):
         key = m.lastgroup
         if key == "stop" or key in output:
@@ -137,7 +144,15 @@ def fields(text: str) -> dict[str, str]:
             or REFERENCE.fullmatch(compact(value))
         ):
             continue
+        # 대상 can mean a grand prize. Prefer an explicit applicant label
+        # anywhere in this source over the first generic heading.
+        if key == "target" and compact(m[0]) == "대상":
+            if generic_target is None and not AWARD.search(compact(value)):
+                generic_target = CONTACT.sub("[비공개]", value)
+            continue
         output[key] = CONTACT.sub("[비공개]", value)
+    if generic_target and "target" not in output:
+        output["target"] = generic_target
     return output
 
 
