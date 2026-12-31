@@ -456,3 +456,56 @@ async def test_vector_rerank_after_release_and_live_filters(indexed, test_url):
         filtered = await service.search(request)
         assert filtered.rerank_status == "skipped"
         assert [h.analysis_id for h in filtered.hits] == [71]
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["off", "multi"])
+async def test_query_api_conditions_and_conflict_order(
+    indexed, settings, test_url, mode
+):
+    with psycopg.connect(test_url) as db:
+        db.execute(
+            "UPDATE crawl.notices SET title='2023년 1학기 장학금' WHERE notice_id='a'"
+        )
+        db.execute(
+            "UPDATE crawl.notices SET title='2027년 1학기 장학금' WHERE notice_id='b'"
+        )
+    model = Mock()
+    model.score.return_value = [-2.0, -2.0]
+    app = create_app(
+        settings.model_copy(update={"query_mode": mode, "reranker_mode": "adaptive"}),
+        reranker=model,
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        payload = {
+            "question": "2027년 가상 장학금 목록과 지원 자격",
+            "origin": "attachment",
+        }
+        r = (
+            (await client.post(URL, json=payload, headers=AUTH))
+            .raise_for_status()
+            .json()
+        )
+        assert r["rerank_status"] == "applied"
+        assert all(x["origin"] == "attachment" for x in r["hits"])
+        if mode == "off":
+            assert "understanding" not in r
+            assert "condition_checks" not in r["hits"][0]
+            assert r["hits"][0]["analysis_id"] == 71
+        else:
+            assert r["understanding"]["years"] == [2027]
+            assert [x["analysis_id"] for x in r["hits"]] == [82, 71]
+            assert [x["condition_checks"]["years"] for x in r["hits"]] == [True, False]
+            payload["limit"] = 1
+            model.score.side_effect = RuntimeError()
+            r = (
+                (await client.post(URL, json=payload, headers=AUTH))
+                .raise_for_status()
+                .json()
+            )
+            assert r["rerank_status"] == "fallback"
+            assert [x["analysis_id"] for x in r["hits"]] == [82]
