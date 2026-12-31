@@ -638,3 +638,30 @@ async def test_full_period_is_not_a_countdown(q, days):
         ],
     )
     assert (r.status, r.value, r.unit) == ("computed", days, "일")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "q,expected",
+    [
+        ("신청 시작부터 수업 종료까지 며칠?", 28),
+        ("접수 시작일부터 종강일까지 기간은 총 며칠?", 28),
+        ("접수 시작일부터 개강일까지 며칠?", 23),
+        ("신청 마감부터 개강까지 며칠?", 13),
+        ("신청 마감 다음 날부터 개강 전날까지 며칠?", 11),
+        ("수업 시작일부터 종료일까지 총 며칠?", 6),
+        ("개강부터 신청 마감까지 며칠?", None),
+    ],
+)
+async def test_cross_period_endpoints(q, expected):
+    req = ReasonRequest(question=q, today="2027-03-01", targets=["초록 캠프"])
+    a = hit("신청 기간: 2027-03-10 ~ 2027-03-20\n수업 기간: 2027-04-01 ~ 2027-04-06")
+    r = await reason(Mock(), req, initial=[a])
+    assert r.value == expected
+    assert r.status == ("computed" if expected is not None else "insufficient")
+
+
+@pytest.mark.anyio
+async def test_missing_course_end_cannot_use_application_end():
+    r = await solve("신청 시작부터 수업 종료까지 며칠?")
+    assert r.status == "insufficient"
