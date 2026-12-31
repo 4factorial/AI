@@ -17,6 +17,7 @@ from app.config import Settings
 from app.db.pool import Database
 from app.providers import Encoder, LocalEncoder, RagService
 from app.retrieval.policy import SearchRequest
+from app.retrieval.reranker import LocalReranker, Reranker
 from app.retrieval.service import InvalidQueryVector, Retriever, SearchResponse
 from app.schemas import (
     AnswerRequest,
@@ -37,10 +38,14 @@ def create_app(
     *,
     rag: RagService | None = None,
     encoder: Encoder | None = None,
+    reranker: Reranker | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     if encoder is None and settings.local_embeddings:
         encoder = LocalEncoder(settings)
+
+    if reranker is None and settings.reranker_mode != "off":
+        reranker = LocalReranker(settings.embedding_device)
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
@@ -51,7 +56,12 @@ def create_app(
         async with database.pool:
             api.state.database = database
             api.state.retriever = Retriever(
-                database, encoder, settings.bm25_cache_seconds
+                database,
+                encoder,
+                settings.bm25_cache_seconds,
+                reranker=reranker,
+                mode=settings.reranker_mode,
+                candidates=settings.reranker_candidates,
             )
             yield
 
@@ -113,7 +123,7 @@ def create_app(
             raise HTTPException(503, "database_unavailable") from None
         return {"status": "ok"}
 
-    @router.post("/search")
+    @router.post("/search", response_model_exclude_unset=True)
     async def search(request: Request, payload: SearchRequest) -> SearchResponse:
         retriever = getattr(request.app.state, "retriever", None)
         if retriever is None:

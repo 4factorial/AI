@@ -41,6 +41,17 @@ curl -fsS http://127.0.0.1:8001/v1/search \
   --json '{"question":"신청 가능한 교내 공모전 목록","board":"general"}'
 ```
 
+### BGE 재정렬
+
+기본값은 `RERANKER_MODE=off`다. 로컬 DB와 인증 키를 설정한 뒤 아래 명령으로 고정 후보 수를 시험할 수 있다. Qwen3를 함께 쓰려면 위의 임베딩 모델도 준비하고 `LOCAL_EMBEDDINGS=true`를 설정한다.
+
+```sh
+uv run --locked --group local hf download BAAI/bge-reranker-v2-m3 --include '*.json' '*.model' 'model.safetensors'
+RERANKER_MODE=fixed RERANKER_CANDIDATES=20 uv run --locked --group local uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-access-log
+```
+
+`RERANKER_MODE=adaptive`는 목록·비교 질문에만 적용한다. [후보 수와 응답 필드](docs/retrieval.md#bge-재정렬)를 참고한다.
+
 ## 자동 임베딩 Worker
 
 [Worker 실행 문서](docs/worker.md)를 참고한다. DATABASE_URL을 설정하고 아래 명령으로 먼저 대상 수를 확인한다.
