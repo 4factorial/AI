@@ -67,13 +67,23 @@ class QueryAnalyzer:
         self._kiwi = None
         self._examples: list[tuple[Route, list[float]]] = []
 
-    def _morphology(self, text: str) -> Route:
+    def _tokens(self, text: str):
         with self._lock:
             if self._kiwi is None:
                 from kiwipiepy import Kiwi
 
                 self._kiwi = Kiwi(num_workers=1)
-            tokens = self._kiwi.tokenize(text)
+            return self._kiwi.tokenize(text)
+
+    def nouns(self, text: str) -> set[str]:
+        return {
+            t.form.casefold()
+            for t in self._tokens(text)
+            if t.tag.startswith(("NN", "SL", "SN"))
+        }
+
+    def _morphology(self, text: str) -> Route:
+        tokens = self._tokens(text)
         stems = {t.form for t in tokens if not t.tag.startswith(("J", "E"))}
         if stems & {
             "목록",

@@ -4,7 +4,7 @@ import asyncio
 import re
 from collections.abc import Sequence
 
-from app.config import RecoveryMode
+from app.config import LinkingMode, RecoveryMode
 from app.reasoning.engine import (
     MAX_TARGETS,
     QUOTED,
@@ -15,7 +15,9 @@ from app.reasoning.engine import (
     operation,
 )
 from app.reasoning.facts import compact
+from app.reasoning.linking import compound_evidence, link
 from app.reasoning.recovery import canonical, recover, season
+from app.reasoning.scope import clauses, scoped
 from app.retrieval.policy import SearchRequest, plan_for
 from app.retrieval.service import Retriever
 from app.retrieval.store import Evidence
@@ -93,15 +95,22 @@ async def reason(
     *,
     initial: Sequence[Evidence] | None = None,
     recovery: RecoveryMode = "off",
+    linking: LinkingMode = "off",
 ) -> ReasonResult:
     base = SearchRequest(
         question=req.question, board=req.board, origin=req.origin, limit=req.limit
     )
     if initial is None:
         initial = (await retriever.search(base, today=req.today)).hits
-    elif req.board is not None:
-        # A caller may reuse results retrieved before the board was selected.
-        initial = [hit for hit in initial if hit.board == req.board]
+    else:
+        # Reused candidates must obey the same scope as a fresh search.
+        board = plan_for(base).board
+        initial = [
+            hit
+            for hit in initial
+            if (board is None or hit.board == board)
+            and (req.origin is None or hit.origin == req.origin)
+        ]
 
     candidates = {h.analysis_id: h for h in initial}
     original = set(candidates)
@@ -124,14 +133,45 @@ async def reason(
         req = req.model_copy(
             update={"question": re.sub(r"학기\s*(?=한)", "학기·", req.question)}
         )
+    op = operation(compact(QUOTED.sub("", req.question)))
+    single = op in ("date", "number")
+    if linking != "off" and single:
+        pieces = clauses(
+            base.question,
+            one_target=len(names) == 1,
+            titles=[*names, *(h.title for h in initial)],
+        )
+        if len(pieces) > 1:
+            # Run before exact-title matching: a single match cannot satisfy
+            # the other clause, even when its title is quoted.
+            evidence = compound_evidence(pieces, list(candidates.values()))
+            return ReasonResult(
+                operation=op,
+                status="insufficient",
+                scope="targets" if names else "retrieved",
+                evidence=evidence,
+                candidate_ids=list(candidates),
+                unresolved_ids=[h.analysis_id for h in evidence],
+                link_method=linking if evidence else None,
+            )
     if not names:
         hits = list(initial)
-        if operation(compact(req.question)) in ("date", "number"):
-            # Avoid computing with an unrelated top hit for an ambiguous question.
-            hits = [h for h in hits if compact(h.title) in compact(req.question)]
-        return await with_candidates(
+        linked = False
+        if single:
+            if linking != "off":
+                hits = scoped(base.question, hits)
+            exact = [h for h in hits if compact(h.title) in compact(req.question)]
+            if not exact and linking != "off":
+                hits = await link(retriever, base.question, hits, linking)
+                linked = bool(hits)
+            else:
+                hits = exact
+        result = await with_candidates(
             compute(req, hits, named=False, missing=[], features=features)
         )
+        if linked:
+            result.link_method = linking
+        return result
     if len(names) > MAX_TARGETS or any(
         not 2 <= len(n) <= 120 or not re.search(r"[가-힣a-zA-Z0-9]", n) for n in names
     ):
@@ -159,10 +199,13 @@ async def reason(
             for hit in result.hits:
                 candidates.setdefault(hit.analysis_id, hit)
 
+    pool = list(candidates.values())
+    if single and linking != "off":
+        pool = scoped(base.question, pool)
     chosen = {}
     missing = []
     for name in names:
-        hit = resolve(name, list(candidates.values()), aliases)
+        hit = resolve(name, pool, aliases)
         if hit is None or hit.analysis_id in chosen:
             missing.append(name)
         else:

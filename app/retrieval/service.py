@@ -133,6 +133,22 @@ class Retriever:
             response.rerank_status = "fallback"
         return response
 
+    async def link_scores(self, question: str, hits: list[Evidence]) -> list[float]:
+        """Reuse scores for the same search, or score the entire shortlist."""
+        if all(h.rerank_score is not None for h in hits):
+            return [h.rerank_score for h in hits]
+        if self.reranker is None:
+            return []
+        try:
+            scores = await self._score_candidates(question, hits)
+            if len(scores) == len(hits) and all(
+                type(s) in (int, float) and isfinite(s) for s in scores
+            ):
+                return scores
+        except Exception as exc:  # noqa: BLE001 - optional provider
+            logger.warning("Link reranking unavailable type=%s", type(exc).__name__)
+        return []
+
     async def _score_candidates(
         self, question: str, hits: list[Evidence]
     ) -> list[float]:

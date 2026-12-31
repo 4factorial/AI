@@ -3,6 +3,10 @@ from typing import Literal
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+type LinkingMode = Literal[
+    "off", "keywords", "fuzzy", "semantic", "reranker", "metadata", "adaptive"
+]
+
 type RecoveryMode = Literal[
     "off", "adjacent", "parent", "aliases", "year", "flexible", "adaptive"
 ]
@@ -30,4 +34,5 @@ class Settings(BaseSettings):
     reranker_mode: Literal["off", "fixed", "adaptive"] = "off"
     reranker_candidates: int = Field(default=20, ge=1, le=50)
     query_mode: QueryMode = "off"
+    entity_linking: LinkingMode = "off"
     evidence_recovery: RecoveryMode = "off"

@@ -146,7 +146,12 @@ def create_app(
         if retriever is None:
             raise HTTPException(503, "database_not_configured")
         try:
-            return await reason(retriever, payload, recovery=settings.evidence_recovery)
+            return await reason(
+                retriever,
+                payload,
+                recovery=settings.evidence_recovery,
+                linking=settings.entity_linking,
+            )
         except InvalidQueryVector:
             raise HTTPException(502, "invalid_embedding") from None
         except Error:
