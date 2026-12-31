@@ -156,7 +156,9 @@ def create_app(
     async def answer(payload: AnswerRequest) -> RagResult:
         if rag is None:
             raise HTTPException(503, "rag_not_configured")
-        return await rag.answer(payload.question, payload.today)
+        if payload.board is None:
+            return await rag.answer(payload.question, payload.today)
+        return await rag.answer(payload.question, payload.today, board=payload.board)
 
     @router.post("/analyze")
     async def analyze(payload: NoticeText) -> NoticeAnalysis:

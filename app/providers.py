@@ -3,11 +3,13 @@ from threading import Lock
 from typing import Protocol
 
 from app.config import Settings
-from app.schemas import NoticeAnalysis, NoticeText, RagResult, Vector
+from app.schemas import Board, NoticeAnalysis, NoticeText, RagResult, Vector
 
 
 class RagService(Protocol):
-    async def answer(self, question: str, today: date) -> RagResult: ...
+    async def answer(
+        self, question: str, today: date, board: Board | None = None
+    ) -> RagResult: ...
     async def analyze(self, notice: NoticeText) -> NoticeAnalysis: ...
 
 
