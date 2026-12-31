@@ -142,19 +142,58 @@ def availability_reference(
         raise Uncertain from exc
 
 
-def _endpoint(q: str, hit: Evidence, today: date) -> Point:
-    opening = bool(re.search("시작|개강|개시", q))
-    closing = bool(re.search("마감|기한|시한|종료|종강|끝|지각", q))
+APPLICATION = re.compile("신청|접수|등록|모집|지원기간")
+COURSE = re.compile("수업|강의|수학|교육|개강|종강")
+OPENING = re.compile("시작|개강|개시")
+CLOSING = re.compile("마감|기한|시한|종료|종강|끝|지각")
+
+
+def _is_course(fragment: str, default: bool = False) -> bool:
+    if re.search("개강|종강", fragment):
+        return True
+    if APPLICATION.search(fragment):
+        return False
+    return bool(COURSE.search(fragment)) or default
+
+
+def _endpoint(
+    q: str, hit: Evidence, today: date, *, default_course: bool = False
+) -> Point:
+    opening = bool(OPENING.search(q))
+    closing = bool(CLOSING.search(q))
     if opening == closing:
         raise Uncertain
-    if re.search("개강|종강|(?:강의|수업|수학)(?:기간)?(?:시작|종료|끝)", q):
-        points = course(hit, today)
-    else:
-        points = window(hit, today)
-    point = points[0 if opening else 1]
+    lookup = course if _is_course(q, default_course) else window
+    point = lookup(hit, today)[0 if opening else 1]
     if point is None:
         raise Uncertain
     return point
+
+
+def _period_days(q: str, hit: Evidence, today: date) -> int | None:
+    # Each side may refer to a different schedule. Only an omitted subject
+    # inherits the left side's schedule ("수업 시작부터 종료까지").
+    text = q.replace("양끝제외", "")
+    bounds = re.search(r"(.+?)(?:부터|[~∼])(.+?)까지", text)
+    if bounds:
+        left, right = bounds.groups()
+        start = _endpoint(left, hit, today)
+        end = _endpoint(right, hit, today, default_course=_is_course(left))
+        excluded = int("다음날" in left) + int("전날" in right)
+    elif "기간" in text and not (
+        OPENING.search(text) or CLOSING.search(text) or "까지" in text
+    ):
+        start, end = (course if _is_course(text) else window)(hit, today)
+        excluded = 0
+    else:
+        return None
+    if not start or not end or end.at.date() < start.at.date():
+        raise Uncertain
+    if start.timed and end.timed and end.at < start.at:
+        raise Uncertain
+    if "양끝제외" in q:
+        excluded = 2
+    return max(0, (end.at.date() - start.at.date()).days + 1 - excluded)
 
 
 def temporal(
@@ -166,25 +205,12 @@ def temporal(
         if not point.timed or point.at.second:
             raise Uncertain
         return (point.at - ref) // timedelta(minutes=1), "분"
-    if "개강" in q and "마감" in q and "며칠" in q:
-        start, _ = course(hit, today)
-        days = (start.at.date() - deadline(hit, today).at.date()).days
-        if days < 0:
-            raise Uncertain
-        return max(0, days - 1), "일"
     if re.search("며칠|몇일|몇분|몇시간", q):
-        # Count a complete interval before resolving a single countdown endpoint.
-        both = re.search(r"(?:시작|개시|개강).{0,20}(?:마감|종료|종강|끝|기한)", q)
-        period = "기간" in q and not re.search("시작|마감|종료|개강|종강|기한|까지", q)
-        if both or period:
-            use_course = re.search(
-                "수업|강의|수학|교육|개강|종강", q
-            ) and not re.search("신청|접수|등록", q)
-            start, end = (course if use_course else window)(hit, today)
-            if not start or not end or "몇분" in q or "몇시간" in q:
+        days = _period_days(q, hit, today)
+        if days is not None:
+            if "몇분" in q or "몇시간" in q:
                 raise Uncertain
-            span = (end.at.date() - start.at.date()).days
-            return (max(0, span - 1) if "양끝제외" in q else span + 1), "일"
+            return days, "일"
         point = _endpoint(q, hit, today)
         if re.search("며칠|몇일", q):
             return (point.at.date() - today).days, "일"
