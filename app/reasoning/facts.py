@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from datetime import date, datetime, time, timedelta
+from fractions import Fraction
 
 from app.analysis.dates import KST, Point, Window, application_window, parse_window
 from app.analysis.dates import compact as date_text
@@ -101,42 +102,91 @@ def reference(text: str) -> datetime | None:
         raise Uncertain from exc
 
 
+DAY_OFFSETS = {"어제": -1, "오늘": 0, "내일": 1, "모레": 2}
+CLOCK = re.compile(
+    r"(?<![\d:])(오전|오후)?(\d{1,2})(?::(\d{2})|시(?:(\d{1,2})분)?)(?![\d:간])"
+)
+
+
+def availability_reference(
+    q: str, today: date, at: time | None
+) -> tuple[date, time | None]:
+    """Use the requested KST day. Do not transfer today's clock to another day."""
+    stamp = reference(q)
+    offsets = {delta for key, delta in DAY_OFFSETS.items() if key in q}
+    if len(offsets) > 1 or (stamp and offsets) or re.search("이번주|다음주|지난주", q):
+        raise Uncertain
+    if stamp:
+        return stamp.date(), stamp.time()
+    offset = next(iter(offsets), 0)
+    try:
+        target = today + timedelta(days=offset)
+    except OverflowError as exc:
+        raise Uncertain from exc
+    clocks = CLOCK.findall(q)
+    if not clocks:
+        if re.search(r"\d+:|\d+시(?!간)", q):
+            raise Uncertain
+        return target, None if offset else at
+    if len(clocks) != 1:
+        raise Uncertain
+    ampm, h, minute, korean = clocks[0]
+    hour = int(h)
+    if ampm:
+        if not 1 <= hour <= 12:
+            raise Uncertain
+        hour = hour % 12 + (12 if ampm == "오후" else 0)
+    try:
+        return target, time(hour, int(minute or korean or 0))
+    except ValueError as exc:
+        raise Uncertain from exc
+
+
+def _endpoint(q: str, hit: Evidence, today: date) -> Point:
+    opening = bool(re.search("시작|개강|개시", q))
+    closing = bool(re.search("마감|기한|시한|종료|종강|끝|지각", q))
+    if opening == closing:
+        raise Uncertain
+    if re.search("개강|종강|(?:강의|수업|수학)(?:기간)?(?:시작|종료|끝)", q):
+        points = course(hit, today)
+    else:
+        points = window(hit, today)
+    point = points[0 if opening else 1]
+    if point is None:
+        raise Uncertain
+    return point
+
+
 def temporal(
     q: str, hit: Evidence, today: date, at: time | None
 ) -> tuple[Value, str | None]:
     ref = reference(q)
-    if ref and re.search("마감|시한|지각", q):
-        end = deadline(hit, today)
-        if not end.timed or end.at.second:
+    if ref and re.search("마감|시한|지각|시작|개강|종강", q):
+        point = _endpoint(q, hit, today)
+        if not point.timed or point.at.second:
             raise Uncertain
-        return (end.at - ref) // timedelta(minutes=1), "분"
+        return (point.at - ref) // timedelta(minutes=1), "분"
     if "개강" in q and "마감" in q and "며칠" in q:
         start, _ = course(hit, today)
         days = (start.at.date() - deadline(hit, today).at.date()).days
         if days < 0:
             raise Uncertain
         return max(0, days - 1), "일"
-    if re.search("수업기간|강의기간|수학기간|개강|종강", q):
-        first, last = course(hit, today)
-        if "며칠" in q and "기간" in q:
-            return (last.at.date() - first.at.date()).days + 1, "일"
-        if re.search("시작|개강|종강|끝", q):
-            chosen = first if re.search("시작|개강", q) else last
-            return chosen.at.date().isoformat(), None
-        raise Uncertain
-    if "며칠" in q or "몇일" in q:
-        if "기간" in q:
-            start, end = window(hit, today)
-            if start is None or end is None:
+    if re.search("며칠|몇일|몇분|몇시간", q):
+        if "기간" in q and not re.search("시작|마감|종료|개강|종강|기한|까지", q):
+            start, end = (course if re.search("수업|강의|수학|교육", q) else window)(
+                hit, today
+            )
+            if not start or not end or "몇분" in q or "몇시간" in q:
                 raise Uncertain
             span = (end.at.date() - start.at.date()).days
             return (max(0, span - 1) if "양끝제외" in q else span + 1), "일"
-        return (deadline(hit, today).at.date() - today).days, "일"
-    if "몇분" in q or "몇시간" in q:
-        end = deadline(hit, today)
-        if not end.timed or at is None:
+        point = _endpoint(q, hit, today)
+        if re.search("며칠|몇일", q):
+            return (point.at.date() - today).days, "일"
+        if not point.timed or at is None:
             raise Uncertain
-        seconds = (end.at - datetime.combine(today, at, tzinfo=KST)) // timedelta(
+        seconds = (point.at - datetime.combine(today, at, tzinfo=KST)) // timedelta(
             seconds=1
         )
         size, unit = (3600, "시간") if "몇시간" in q else (60, "분")
@@ -149,19 +199,14 @@ def temporal(
         and not re.search("언제|몇시|마감시각", q)
     ):
         return relative(q, today, deadline(hit, today).at.date()), None
-    if re.search("언제|마감일|마감시각|몇시", q):
-        if "시작" in q:
-            end, _ = window(hit, today)
-            if not end:
-                raise Uncertain
-        elif "마감" in q or "기한" in q or "시한" in q:
-            end = deadline(hit, today)
-        else:
+    if re.search("언제|마감일|마감시각|몇시|개강|종강", q):
+        point = _endpoint(q, hit, today)
+        if not point.timed and re.search("몇시|시각", q):
             raise Uncertain
-        if not end.timed and re.search("몇시|시각", q):
-            raise Uncertain
-        return (end.at.isoformat() if end.timed else end.at.date().isoformat()), None
-    return status(hit, today, at), None
+        return (
+            point.at.isoformat() if point.timed else point.at.date().isoformat()
+        ), None
+    return status(hit, *availability_reference(q, today, at)), None
 
 
 NUMBER = r"(?:\d{1,3}(?:,\d{3}){1,3}|\d{1,9})"
@@ -169,7 +214,7 @@ MONEY = rf"({NUMBER})(만|천)?원"
 LABELS = {
     "money": (r"지원금|장학금|지급액", MONEY),
     "monthly": (r"월지원금|월장학금|월지급액", MONEY),
-    "person": (r"1인당지원금|인당지원금", MONEY),
+    "person": (r"(?:1인당|인당|한명당)(?:지원금|장학금|지급액)", MONEY),
     "hourly": (r"시간당요금|시간당이용료", MONEY),
     "months": (r"지급기간|지원기간", rf"({NUMBER})개월"),
     "people": (r"모집인원|정원|선발인원", rf"({NUMBER})명"),
@@ -220,6 +265,63 @@ def operand(q: str, unit: str) -> int:
     return int(matches[0].replace(",", ""))
 
 
+DURATION = re.compile(
+    r"(?<![\d.,+\-])(?:(\d{1,6}(?:\.\d{1,6})?)시간(?:(\d{1,2})분)?|(\d{1,6})분)"
+)
+
+
+def hourly_cost(q: str, hit: Evidence) -> int:
+    durations = list(DURATION.finditer(q))
+    if len(durations) != 1:
+        raise Uncertain
+    match = durations[0]
+    hours, part, standalone = match.groups()
+    rest = q[: match.start()] + q[match.end() :]
+    if re.search(r"시간(?!당)|분|초|일간|반|개월", rest):
+        raise Uncertain
+    if part and ("." in hours or int(part) >= 60):
+        raise Uncertain
+    minutes = Fraction(hours or 0) * 60 + int(part or standalone or 0)
+    if minutes.denominator != 1 or minutes <= 0:
+        raise Uncertain
+    if minutes % 60 and re.search(
+        r"올림|절사|최소|단위|추가요금|기본요금|할인", compact(hit.body)
+    ):
+        raise Uncertain
+    cost = amount(hit, "hourly") * minutes / 60
+    if cost.denominator != 1:
+        raise Uncertain
+    return int(cost)
+
+
+def payment(q: str, hit: Evidence) -> int:
+    monthly = bool(re.search(r"매월|월별|월당|한달|월(?:지원금|장학금|지급액)", q))
+    person = bool(re.search(r"1인당|인당|한명당|개인별|개인당|한사람당", q))
+    total = bool(re.search("총액|합계|총얼마|총몇원|전체|누적", q))
+    if monthly and person:
+        raise Uncertain
+    if not total:
+        if person:
+            return amount(hit, "person")
+        if monthly:
+            return amount(hit, "monthly")
+        return amount(hit, "money")
+    if person and not re.search("전체인원|모든인원", q):
+        # An individual total is not the total for all recipients.
+        if "누적" in q or "개월" in q:
+            raise Uncertain
+        return amount(hit, "person")
+    factors = []
+    for price, count in [("monthly", "months"), ("person", "people")]:
+        try:
+            factors.append(amount(hit, price) * amount(hit, count))
+        except Uncertain:
+            continue
+    if len(factors) != 1:
+        raise Uncertain
+    return factors[0]
+
+
 def arithmetic(q: str, hit: Evidence) -> tuple[int, str]:
     if "학점" in q:
         delta = amount(hit, "credits") - operand(q, "학점")
@@ -232,16 +334,8 @@ def arithmetic(q: str, hit: Evidence) -> tuple[int, str]:
         return max(0, amount(hit, "people") - amount(hit, "enrolled")), "명"
     if "몇분" in q:
         return amount(hit, "minutes"), "분"
-    if "시간" in q and re.search("비용|요금|이용료|총얼마", q):
-        return operand(q, "시간") * amount(hit, "hourly"), "원"
-    if not re.search("장학|지원금|지급액", q):
-        raise Uncertain
-    factors = []
-    for price, count in [("monthly", "months"), ("person", "people")]:
-        try:
-            factors.append(amount(hit, price) * amount(hit, count))
-        except Uncertain:
-            continue
-    if len(factors) != 1:
-        raise Uncertain
-    return factors[0], "원"
+    if re.search("시간|분", q) and re.search("비용|요금|이용료|총얼마", q):
+        return hourly_cost(q, hit), "원"
+    if re.search("장학|지원금|지급액", q):
+        return payment(q, hit), "원"
+    raise Uncertain
