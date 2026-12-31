@@ -4,6 +4,7 @@ import asyncio
 import re
 from collections.abc import Sequence
 
+from app.config import RecoveryMode
 from app.reasoning.engine import (
     MAX_TARGETS,
     QUOTED,
@@ -14,33 +15,42 @@ from app.reasoning.engine import (
     operation,
 )
 from app.reasoning.facts import compact
+from app.reasoning.recovery import canonical, recover, season
 from app.retrieval.policy import SearchRequest, plan_for
 from app.retrieval.service import Retriever
 from app.retrieval.store import Evidence
 
 ALL_FEATURES = Features()
-SCHOOL = re.compile(
-    r"(?<![가-힣])([가-힣]{1,12}대(?:학교)?)(?:\(([^()]{1,24})\))?(?=와|과|의|에|로|[,.?!·:;]|\s|$)"
-)
+SCHOOL_NAME = r"(?<![가-힣])([가-힣]{1,12}대(?:학교)?)(?:\(([^()]{1,24})\))?"
+SCHOOL_END = r"와|과|의|에|로|[,.?!·:;]|\s|$"
+SCHOOL = re.compile(SCHOOL_NAME + rf"(?={SCHOOL_END})")
+SCHOOL_WITH_PARTICLES = re.compile(SCHOOL_NAME + rf"(?={SCHOOL_END}|[가는를](?=\s))")
 YEAR = re.compile(r"20\d{2}(?=\s*(?:학년도|년))")
 TERM = re.compile(r"[12]학기|하계|동계")
 
 
-def targets(req: ReasonRequest) -> list[str]:
+def targets(req: ReasonRequest, *, aliases: bool = False) -> list[str]:
     if req.targets:
         return req.targets
     names = [m[0][1:-1].strip() for m in QUOTED.finditer(req.question)]
     if names:
         return names
     q = req.question
+    if aliases:
+        q = season(q)
     if "교류" in q or (YEAR.search(q) and TERM.search(q)):
-        year = term = ""
+        schools = SCHOOL_WITH_PARTICLES if aliases else SCHOOL
+        all_years = set(YEAR.findall(q)) if aliases else set()
+        all_terms = set(TERM.findall(q)) if aliases else set()
+        shared_term = next(iter(all_terms)) if len(all_terms) == 1 else ""
+        year = next(iter(all_years)) if len(all_years) == 1 else ""
+        term = shared_term
         offset = 0
-        for match in SCHOOL.finditer(q):
+        for match in schools.finditer(q):
             prefix = q[offset : match.start()]
             if years := YEAR.findall(prefix):
                 year = years[-1]
-                term = ""
+                term = shared_term
             if terms := TERM.findall(prefix):
                 term = terms[-1]
             school, track = match.groups()
@@ -54,13 +64,25 @@ def targets(req: ReasonRequest) -> list[str]:
     return names
 
 
-def resolve(name: str, hits: Sequence[Evidence]) -> Evidence | None:
+def resolve(
+    name: str, hits: Sequence[Evidence], aliases: bool = False
+) -> Evidence | None:
     key = compact(name).casefold()
     exact = [h for h in hits if compact(h.title).casefold() == key]
     if exact:
         return exact[0] if len(exact) == 1 else None
+    if aliases:
+        name = canonical(name)
     terms = name.casefold().split()
-    matches = [h for h in hits if all(t in compact(h.title).casefold() for t in terms)]
+    matches = [
+        h
+        for h in hits
+        if all(
+            t
+            in (canonical(compact(h.title)) if aliases else compact(h.title).casefold())
+            for t in terms
+        )
+    ]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -70,6 +92,7 @@ async def reason(
     features: Features = ALL_FEATURES,
     *,
     initial: Sequence[Evidence] | None = None,
+    recovery: RecoveryMode = "off",
 ) -> ReasonResult:
     base = SearchRequest(
         question=req.question, board=req.board, origin=req.origin, limit=req.limit
@@ -80,24 +103,36 @@ async def reason(
     candidates = {h.analysis_id: h for h in initial}
     original = set(candidates)
 
-    def with_candidates(result: ReasonResult) -> ReasonResult:
+    aliases = recovery in ("aliases", "adaptive")
+
+    async def with_candidates(result: ReasonResult) -> ReasonResult:
+        result = await recover(retriever, req, result, features, recovery)
+        # Public comparison failures identify the whole comparison group.
+        # Per-operand retry state is only meaningful during recovery.
+        if result.operation == "compare" and result.unresolved_ids:
+            result.unresolved_ids = [h.analysis_id for h in result.evidence]
         result.candidate_ids = list(candidates)
         result.added_ids = [n for n in candidates if n not in original]
         return result
 
-    names = targets(req)
+    names = targets(req, aliases=aliases)
+    if recovery in ("flexible", "adaptive"):
+        # Without a token boundary, "1학기 한국..." contains a spurious 기한.
+        req = req.model_copy(
+            update={"question": re.sub(r"학기\s*(?=한)", "학기·", req.question)}
+        )
     if not names:
         hits = list(initial)
         if operation(compact(req.question)) in ("date", "number"):
             # Avoid computing with an unrelated top hit for an ambiguous question.
             hits = [h for h in hits if compact(h.title) in compact(req.question)]
-        return with_candidates(
+        return await with_candidates(
             compute(req, hits, named=False, missing=[], features=features)
         )
     if len(names) > MAX_TARGETS or any(
         not 2 <= len(n) <= 120 or not re.search(r"[가-힣a-zA-Z0-9]", n) for n in names
     ):
-        return with_candidates(
+        return await with_candidates(
             ReasonResult(
                 operation="unsupported", status="insufficient", scope="targets"
             )
@@ -106,10 +141,13 @@ async def reason(
     if features.supplement:
         queries = [
             SearchRequest(
-                question=n, board=plan_for(base).board, origin=base.origin, limit=10
+                question=canonical(n) if aliases else n,
+                board=plan_for(base).board,
+                origin=base.origin,
+                limit=10,
             )
             for n in dict.fromkeys(names)
-            if resolve(n, initial) is None
+            if resolve(n, initial, aliases) is None
         ]
         results = await asyncio.gather(
             *(retriever.search(query, today=req.today) for query in queries)
@@ -121,12 +159,12 @@ async def reason(
     chosen = {}
     missing = []
     for name in names:
-        hit = resolve(name, list(candidates.values()))
+        hit = resolve(name, list(candidates.values()), aliases)
         if hit is None or hit.analysis_id in chosen:
             missing.append(name)
         else:
             chosen[hit.analysis_id] = hit
-    return with_candidates(
+    return await with_candidates(
         compute(
             req,
             list(chosen.values()),
