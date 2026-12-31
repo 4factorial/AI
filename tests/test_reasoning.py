@@ -165,6 +165,25 @@ async def test_supplement_and_day_scope():
 
 
 @pytest.mark.anyio
+async def test_selected_board_limits_reused_and_supplemental_hits():
+    req = ReasonRequest(
+        question="일반공지에서 「초록 캠프」와 「가을 연수」 지원금 차이",
+        board="academic",
+        today=TODAY,
+    )
+    general = hit("지원금: 2만원")
+    academic = hit("지원금: 9만원", "가을 연수", 2).model_copy(
+        update={"board": "academic"}
+    )
+    svc = Mock(search=AsyncMock(return_value=Mock(hits=[])))
+    result = await reason(svc, req, initial=[general, academic])
+    assert result.status == "insufficient" and result.missing == ["초록 캠프"]
+    assert result.candidate_ids == [2] and result.evidence == [academic]
+    svc.search.assert_awaited_once()
+    assert svc.search.call_args.args[0].board == "academic"
+
+
+@pytest.mark.anyio
 async def test_ambiguous_and_missing_must_not_win():
     req = ReasonRequest(question="마감일 비교", targets=["캠프", "연수"], today=TODAY)
     svc = Mock(search=AsyncMock(return_value=Mock(hits=[])))

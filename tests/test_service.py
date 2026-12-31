@@ -1,10 +1,15 @@
 from datetime import date
+from pathlib import Path
+from unittest.mock import AsyncMock
 
+import psycopg
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.config import Settings
 from app.main import create_app
+from app.reasoning.engine import ReasonRequest
+from app.reasoning.service import reason
 from app.schemas import NoticeAnalysis, RagResult
 
 pytestmark = pytest.mark.anyio
@@ -98,9 +103,10 @@ async def test_no_fake_success(client, path, payload):
     assert (await api.post(route, json=payload)).status_code == 401
 
 
-async def test_rag_contract(client):
+@pytest.mark.parametrize("scope", [{}, {"board": None}])
+async def test_rag_contract(client, scope):
     api = await client(rag=FakeRag())
-    assert (await api.post("/v1/answer", json=QUESTION)).json() == {
+    assert (await api.post("/v1/answer", json=QUESTION | scope)).json() == {
         "answer": "내일까지",
         "notice_ids": [17],
     }
@@ -115,6 +121,73 @@ async def test_rag_contract(client):
         "target": "재학생",
         "application_method": None,
     }
+
+
+@pytest.mark.parametrize("board", ["general", "academic"])
+async def test_answer_passes_selected_board(client, board):
+    rag = AsyncMock()
+    rag.answer.return_value = RagResult(answer="내일까지", notice_ids=[17])
+    api = await client(rag=rag)
+    payload = QUESTION | {"board": board}
+    result = await api.post("/v1/answer", json=payload)
+    assert result.status_code == 200
+    assert result.json() == {"answer": "내일까지", "notice_ids": [17]}
+    rag.answer.assert_awaited_once_with("신청 기간은?", date(2026, 12, 30), board=board)
+
+    unconfigured = await client()
+    response = await unconfigured.post("/v1/answer", json=payload)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "rag_not_configured"}
+
+
+@pytest.mark.parametrize("board", ["all", "", "GENERAL", "academic ", 1, False, []])
+async def test_invalid_board_does_not_reach_provider(client, board):
+    rag = AsyncMock()
+    api = await client(rag=rag)
+    response = await api.post("/v1/answer", json=QUESTION | {"board": board})
+    assert response.status_code == 422
+    rag.answer.assert_not_awaited()
+
+
+@pytest.mark.integration
+async def test_answer_board_isolates_same_title_deadlines(settings, test_url):
+    with psycopg.connect(test_url) as db:
+        db.execute((Path(__file__).parent / "fixtures" / "database.sql").read_text())
+        db.execute("UPDATE crawl.notices SET category='academic' WHERE notice_id='b'")
+        db.execute("""UPDATE crawl.chunks SET body='가상 공지 신청 마감: ' ||
+            CASE WHEN notice_id='a' THEN '2026-12-31' ELSE '2027-01-02' END""")
+
+    class ReasoningRag(FakeRag):
+        async def answer(self, question, today, board=None):
+            req = ReasonRequest(question=question, today=today, board=board)
+            result = await reason(app.state.retriever, req)
+            return RagResult(
+                answer=f"{result.value}일" if result.status == "computed" else "보류",
+                notice_ids=result.selected_ids,
+            )
+
+    app = create_app(settings, rag=ReasoningRag())
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            headers={"Authorization": "Bearer test-only"},
+        ) as api,
+    ):
+        for board, expected, ids in [
+            ("academic", "3일", [82]),
+            ("general", "1일", [71]),
+            (None, "보류", []),
+        ]:
+            payload = {
+                "question": "「가상 공지」 신청 마감까지 며칠?",
+                "today": "2026-12-30",
+                "board": board,
+            }
+            response = await api.post("/v1/answer", json=payload)
+            assert response.status_code == 200
+            assert response.json() == {"answer": expected, "notice_ids": ids}
 
 
 @pytest.mark.parametrize("question", ["  ", "가" * 1001])
