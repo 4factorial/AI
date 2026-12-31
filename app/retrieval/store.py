@@ -25,6 +25,7 @@ class Evidence(Contract):
     similarity: float | None
     bm25: float
     score: float
+    rerank_score: float | None = None
 
 
 ELIGIBLE = sql.SQL("""
