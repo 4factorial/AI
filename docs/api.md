@@ -1,8 +1,8 @@
 # BE와 AI 서버 연동
 
-[BE RagClient](https://github.com/4factorial/BE/blob/b396739f9e2bf78a36d92d6a5ff9d279a5172d9b/app/services/rag_client.py)의 함수 서명을 기준으로 작성했다.
+[BE RagClient](https://github.com/4factorial/BE/blob/8912ab33376817d3551534526178250ad667a2f7/app/services/rag_client.py)의 함수 서명을 기준으로 작성했다.
 외부 심사용 `POST /api/chat`은 BE가 제공한다. AI는 내부 요청을 받는다.
-BE가 이미 호출하는 경로는 임베딩뿐이다. 공지 분석과 검색은 AI 내부에서 제공하고 BE 호출부는 별도로 연결한다.
+BE는 임베딩과 답변 API를 호출한다. 공지 분석과 검색은 AI 내부에서 제공한다.
 
 | 내부 경로 | BE 메서드 | 현재 동작 |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ BE가 이미 호출하는 경로는 임베딩뿐이다. 공지 분석과 검색�
 | POST /v1/embeddings | embed | 로컬 모델 활성화 시 벡터 반환 |
 | POST /v1/search | 내부 근거 검색 | [질문별 검색 전략과 반환 필드](retrieval.md) |
 | POST /v1/reason | 내부 계산 | [날짜·숫자 계산과 복수 문서 추론](reasoning.md) |
-| POST /v1/answer | answer | RagService 연결 전 503 |
+| POST /v1/answer | answer | 선택한 게시판을 답변 서비스에 전달한다. RagService 연결 전에는 503을 반환한다. |
 | POST /v1/analyze | analyze | 기본 규칙 분석기로 공지 정보 추출 |
 
 모든 POST 요청은 JSON 본문을 사용한다. `/v1` 경로는 `Authorization: Bearer <AI_API_KEY>` 헤더를 사용한다. 내부망 또는 HTTPS로 연결한다. 앱 로그에는 경로, 상태 코드, 처리 시간과 오류 종류만 남긴다. URL에 키나 질문을 넣지 않는다.
@@ -28,8 +28,23 @@ BE에 `EMBEDDING_BASE_URL=http://127.0.0.1:8001/v1`(같은 머신 기준), `EMBE
 
 ## 답변
 
+BE의 `AI_BASE_URL`에는 `/v1`까지 포함하고 두 서버에 같은 `AI_API_KEY`를 설정한다. 예를 들어 BE가 `http://127.0.0.1:8001/v1`에 `/answer`를 붙이면 AI의 `POST /v1/answer`로 연결된다.
+
+대화방 첫 질문과 후속 질문마다 `board`를 지정할 수 있다. 심사용 `POST /api/chat`은 게시판 선택값을 보내지 않는다.
+
+| 요청의 `board` | 처리 |
+| --- | --- |
+| `"general"` | 일반공지로 제한한다. |
+| `"academic"` | 학사공지로 제한한다. |
+| 생략 또는 `null` | 게시판을 지정하지 않는다. 기존 검색 정책은 질문에 명시된 범위를 해석할 수 있다. |
+| `"all"`, 빈 문자열 등 그 외 값 | 답변 서비스를 호출하기 전에 422를 반환한다. |
+
+답변 서비스는 `RagService.answer(question, today, board=None)`을 구현한다. 선택값을 받으면 `ReasonRequest` 또는 `SearchRequest`에 그대로 넘긴다. 명시한 게시판이 질문 문구보다 우선하며 보완 검색과 출처 선택에도 같은 범위를 적용한다. 생략과 `null`은 기존 두 인자 호출을 유지한다.
+
+인증된 요청에 답변 서비스가 연결되지 않았으면 503(`rag_not_configured`)을 반환한다. 이때 BE는 선택한 게시판 안에서 제목으로 공지를 찾아 대체 답변을 만든다.
+
 ```json
-{"question":"장학금 신청은 언제까지야?","today":"2026-12-30"}
+{"question":"장학금 신청은 언제까지야?","today":"2026-12-30","board":"academic"}
 ```
 
 ```json

@@ -7,12 +7,12 @@ from typing import Literal
 from pydantic import Field, field_validator
 
 from app.retrieval.conditions import QueryInfo
-from app.schemas import Contract, Text
+from app.schemas import Board, Contract, Text
 
 
 class SearchRequest(Contract):
     question: Text = Field(max_length=1000)
-    board: Literal["general", "academic"] | None = None
+    board: Board | None = None
     origin: Literal["notice", "attachment"] | None = None
     limit: int | None = Field(default=None, ge=1, le=20, strict=True)
 
@@ -30,7 +30,7 @@ class Plan(Contract):
     limit: int
     bm25_weight: float
     prefer_attachment: bool
-    board: Literal["general", "academic"] | None
+    board: Board | None
     origin: Literal["notice", "attachment"] | None
 
 

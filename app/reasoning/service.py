@@ -99,6 +99,9 @@ async def reason(
     )
     if initial is None:
         initial = (await retriever.search(base, today=req.today)).hits
+    elif req.board is not None:
+        # A caller may reuse results retrieved before the board was selected.
+        initial = [hit for hit in initial if hit.board == req.board]
 
     candidates = {h.analysis_id: h for h in initial}
     original = set(candidates)

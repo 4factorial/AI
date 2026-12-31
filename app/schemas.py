@@ -12,6 +12,7 @@ from pydantic import (
 )
 
 DIMENSIONS = 1024
+type Board = Literal["general", "academic"]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Vector = Annotated[
     list[FiniteFloat], Field(min_length=DIMENSIONS, max_length=DIMENSIONS)
@@ -25,6 +26,7 @@ class Contract(BaseModel):
 class AnswerRequest(Contract):
     question: Text = Field(max_length=1000)
     today: date
+    board: Board | None = None
 
 
 class RagResult(Contract):
