@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from contextvars import copy_context
 from math import isfinite
 from time import monotonic
 from typing import Literal
@@ -45,6 +46,7 @@ class Retriever:
         self.encoder = encoder
         self.ttl = ttl
         self._lock = asyncio.Lock()
+        self._rerank_slot = asyncio.Semaphore(1)
         self._index: BM25 | None = None
         self._expires = 0.0
 
@@ -87,11 +89,7 @@ class Retriever:
 
         # Release the database connection before cross-encoder inference.
         try:
-            if self.reranker is None:
-                raise RuntimeError("Missing reranker")
-            logits = await asyncio.to_thread(
-                self.reranker.score, request.question, [hit.body for hit in hits]
-            )
+            logits = await self._score_candidates(request.question, hits)
             if (
                 not isinstance(logits, list)
                 or len(logits) != len(hits)
@@ -113,6 +111,36 @@ class Retriever:
             logger.warning("Reranking failed type=%s", type(exc).__name__)
             response.rerank_status = "fallback"
         return response
+
+    async def _score_candidates(
+        self, question: str, hits: list[Evidence]
+    ) -> list[float]:
+        if self.reranker is None:
+            raise RuntimeError("Missing reranker")
+        # Wait on the event loop, not inside a worker shared with BM25 and encoding.
+        loop = asyncio.get_running_loop()
+        await self._rerank_slot.acquire()
+        try:
+            job = loop.run_in_executor(
+                None,
+                copy_context().run,
+                self.reranker.score,
+                question,
+                [h.body for h in hits],
+            )
+        except BaseException:
+            self._rerank_slot.release()
+            raise
+
+        # Cancelling a search cannot stop synchronous inference. Only the worker's
+        # completion may admit the next job, even after its caller has gone away.
+        job.add_done_callback(self._rerank_finished)
+        return await asyncio.shield(job)
+
+    def _rerank_finished(self, job: asyncio.Future[list[float]]) -> None:
+        self._rerank_slot.release()
+        if not job.cancelled():
+            job.exception()  # Observe failures even when the caller was cancelled.
 
     def _enabled(self, plan: Plan) -> bool:
         return self.mode == "fixed" or (
