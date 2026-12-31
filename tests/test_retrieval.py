@@ -47,6 +47,7 @@ def test_policy(question, strategy, weight, count):
         {"question": "가" * 1001},
         {"question": "공지", "board": "other"},
         {"question": "공지", "origin": "none"},
+        {"question": "공지", "origin": "pdf"},
         {"question": "공지", "limit": 0},
         {"question": "공지", "limit": 21},
         {"question": "공지", "limit": True},
@@ -276,3 +277,50 @@ async def test_hybrid_combines_semantic_and_keyword_evidence(indexed):
         assert [h.analysis_id for h in general.hits] == [71, 82]
         listing = await service.search(SearchRequest(question="장학금 목록"))
         assert [h.analysis_id for h in listing.hits] == [82, 71]
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_attachment_filter_preserves_pdf_evidence(indexed, test_url):
+    async with indexed.pool:
+        service = Retriever(indexed, None)
+        result = await service.search(
+            SearchRequest(question="가상", origin="attachment")
+        )
+        hits = {h.analysis_id: h for h in result.hits}
+        assert set(hits) == {71, 82}
+        assert {h.origin for h in hits.values()} == {"attachment"}
+        assert hits[71].chunk_id == "extra"
+        assert hits[82].source_url == "https://example.org/example.pdf"
+        assert hits[82].locator == "2"
+        body = await service.search(SearchRequest(question="가상", origin="notice"))
+        assert [(h.analysis_id, h.origin) for h in body.hits] == [(71, "notice")]
+    with psycopg.connect(test_url) as db:
+        assert db.execute(
+            "SELECT origin FROM crawl.chunks WHERE source_id='kau-main' AND notice_id='b'"
+        ).fetchone() == ("pdf",)
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_attachment_bonus_for_both_storage_formats(indexed):
+    encoder = Mock()
+    encoder.encode.return_value = [X]
+    async with indexed.pool:
+        async with indexed.repository() as repo:
+            for chunk in await repo.pending_chunks():
+                assert await repo.put_embedding(chunk, X)
+        service = Retriever(indexed, encoder)
+        # Equal cosine similarity and no keyword overlap isolate the attachment bonus.
+        for question, origin, expected in [
+            ("PDF", None, 1.05),
+            ("PDF", "attachment", 1.0),
+            ("천문대", None, 1.0),
+        ]:
+            result = await service.search(
+                SearchRequest(question=question, origin=origin)
+            )
+            assert [h.analysis_id for h in result.hits] == [71, 82]
+            assert [h.score for h in result.hits] == pytest.approx([expected, expected])
+            if question == "PDF":
+                assert all(h.origin == "attachment" for h in result.hits)
