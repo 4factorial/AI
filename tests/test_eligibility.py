@@ -105,3 +105,21 @@ def test_unlabelled_ban_is_not_positive_evidence():
     info = extract("2학년", "single", True)
     assert check(info, "모집", "2학년 지원 금지", date(2027, 3, 1))["grades"] is False
     assert check(info, "모집", "2학년 참여 후기", date(2027, 3, 1))["grades"] is None
+
+
+@pytest.mark.parametrize(
+    "question,verify",
+    [
+        ("2학년이 신청할 수 있는 장학금 알려줘", False),
+        ("2학년이 지원 가능한 장학금 있나요?", False),
+        ("2학년이 신청할 수 있는 프로그램이 있나요?", False),
+        ("2학년이 참여할 수 있는 특강 중 어떤 게 있나요?", False),
+        ("2학년이 신청할 수 있어?", True),
+        ("2학년도 신청 대상인가요?", True),
+        ("2학년도 되나요?", True),
+    ],
+)
+def test_eligibility_question_vs_discovery(question, verify):
+    for mode in ("conditions", "multi"):
+        info = QueryAnalyzer(mode, None).analyze(SearchRequest(question=question), None)
+        assert info.verify_eligibility is verify

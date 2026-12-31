@@ -573,3 +573,21 @@ async def test_explanation_keeps_negative_evidence_but_list_prefers_matches(
         )
         assert not listing.understanding.verify_eligibility
         assert listing.hits[0].analysis_id == 82
+        # A relative clause is not an eligibility question. Verify that
+        # applying limit=1 keeps the matching notice, including after BGE.
+        query = SearchRequest(
+            question="2학년이 신청할 수 있는 가상 장학금 알려줘", limit=1
+        )
+        model = Mock()
+        model.score.side_effect = lambda _, docs: [
+            float("3학년" in doc) for doc in docs
+        ]
+        reranked = Retriever(
+            indexed, None, mode="adaptive", reranker=model, query_mode=mode
+        )
+        for engine in [service, reranked]:
+            result = await engine.search(query)
+            assert result.plan.strategy == "list"
+            assert not result.understanding.verify_eligibility
+            assert [h.analysis_id for h in result.hits] == [82]
+        assert result.rerank_status == "applied"
