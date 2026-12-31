@@ -50,13 +50,14 @@ async def index_chunks(repo: Repository) -> list[Chunk]:
 RANK = (
     sql.SQL("""
     WITH eligible AS (
-        SELECT c.*, a.id AS analysis_id,n.title,n.category AS board,
+        SELECT c.source_id,c.notice_id,c.chunk_id,c.content_hash,c.body,c.source_url,c.locator,
+               CASE WHEN c.origin='pdf' THEN 'attachment' ELSE c.origin END AS origin,
+               a.id AS analysis_id,n.title,n.category AS board,
                n.source_url AS notice_url
 """)
     + ELIGIBLE
     + sql.SQL("""
         AND (%(board)s::text IS NULL OR n.category=%(board)s)
-        AND (%(origin)s::text IS NULL OR c.origin=%(origin)s)
     ), keywords AS (
         SELECT * FROM unnest(%(notices)s::text[],%(chunks)s::text[],
                               %(hashes)s::text[],%(scores)s::float8[])
@@ -71,6 +72,7 @@ RANK = (
           AND e.source_id=c.source_id AND e.notice_id=c.notice_id
           AND e.chunk_id=c.chunk_id AND e.content_hash=c.content_hash
           AND e.model=%(model)s AND e.dimension=%(dimension)s
+        WHERE (%(origin)s::text IS NULL OR c.origin=%(origin)s)
     ), blended AS (
         SELECT *,coalesce(similarity,0)
             + %(weight)s::float8 * bm25 / greatest(1.0,max(bm25) OVER ())
