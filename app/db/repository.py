@@ -4,10 +4,24 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, sql
 from psycopg.rows import class_row
 
 from app.schemas import DIMENSIONS
+
+PENDING = sql.SQL("""
+FROM crawl.chunks c
+JOIN crawl.notices n USING (source_id, notice_id)
+WHERE c.source_id = %s AND n.status = 'ok'
+  AND NOT EXISTS (
+      SELECT 1 FROM crawl.embeddings e
+      WHERE (e.source_id, e.notice_id, e.chunk_id) =
+            (c.source_id, c.notice_id, c.chunk_id)
+        AND e.model = %s AND e.dimension = %s
+        AND e.content_hash = c.content_hash
+        AND vector_norm(e.embedding) > 0
+  )
+""")
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,26 +69,29 @@ class Repository:
         self.source = source
         self.model = model
 
-    async def pending_chunks(self, limit: int = 64) -> list[Chunk]:
-        async with self.db.cursor(row_factory=class_row(Chunk)) as cur:
-            await cur.execute(
-                """
-                SELECT c.source_id, c.notice_id, c.chunk_id, c.content_hash, c.body
-                FROM crawl.chunks c
-                JOIN crawl.notices n USING (source_id, notice_id)
-                WHERE c.source_id = %s AND n.status = 'ok'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM crawl.embeddings e
-                      WHERE (e.source_id, e.notice_id, e.chunk_id) =
-                            (c.source_id, c.notice_id, c.chunk_id)
-                        AND e.model = %s AND e.dimension = %s
-                        AND e.content_hash = c.content_hash
-                        AND vector_norm(e.embedding) > 0
-                  )
-                ORDER BY c.notice_id, c.chunk_id LIMIT %s
-                """,
-                (self.source, self.model, DIMENSIONS, bounded_limit(limit)),
+    async def pending_count(self) -> int:
+        cur = await self.db.execute(
+            sql.SQL("SELECT count(*) ") + PENDING,
+            (self.source, self.model, DIMENSIONS),
+        )
+        return (await cur.fetchone())[0]
+
+    async def pending_chunks(
+        self, limit: int = 64, *, after: tuple[str, str] | None = None
+    ) -> list[Chunk]:
+        query = (
+            sql.SQL(
+                "SELECT c.source_id, c.notice_id, c.chunk_id, c.content_hash, c.body "
             )
+            + PENDING
+        )
+        params = [self.source, self.model, DIMENSIONS]
+        if after is not None:
+            query += sql.SQL(" AND (c.notice_id, c.chunk_id) > (%s, %s)")
+            params.extend(after)
+        query += sql.SQL(" ORDER BY c.notice_id, c.chunk_id LIMIT %s")
+        async with self.db.cursor(row_factory=class_row(Chunk)) as cur:
+            await cur.execute(query, [*params, bounded_limit(limit)])
             return await cur.fetchall()
 
     async def put_embedding(self, chunk: Chunk, values: Sequence[float]) -> bool:

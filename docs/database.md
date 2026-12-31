@@ -23,23 +23,9 @@
 
 ## 사용 예시
 
-아래는 후속 Worker에서 한 배치를 처리하는 예다. 추론 중에는 DB 연결을 반납한다.
+[자동 임베딩 Worker](worker.md)는 세션 잠금을 위해 연결을 한 개 사용한다. API 풀과 분리하고 추론 중에는 트랜잭션을 열지 않는다. Worker는 crawl 테이블만 사용하며 public.notice_analyses는 검색·DB 상태 확인에 필요하다.
 
 ```python
-import asyncio
-
-async def index_batch(database, encoder):
-    async with database.repository() as repo:
-        chunks = await repo.pending_chunks()
-    if not chunks:
-        return 0
-    vectors = await asyncio.to_thread(encoder.encode, [c.body for c in chunks])
-    saved = 0
-    async with database.repository() as repo:
-        for chunk, vector in zip(chunks, vectors, strict=True):
-            saved += await repo.put_embedding(chunk, vector)
-    return saved
-
 async def retrieve(database, query_vector):
     async with database.repository() as repo:
         return await repo.search(query_vector, limit=5)
