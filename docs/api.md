@@ -2,17 +2,18 @@
 
 [BE RagClient](https://github.com/4factorial/BE/blob/b396739f9e2bf78a36d92d6a5ff9d279a5172d9b/app/services/rag_client.py)의 함수 서명을 기준으로 작성했다.
 외부 심사용 `POST /api/chat`은 BE가 제공한다. AI는 내부 요청을 받는다.
-BE가 이미 호출하는 경로는 임베딩뿐이다. 답변과 공지 분석 경로는 이번 PR의 제안이다.
+BE가 이미 호출하는 경로는 임베딩뿐이다. 공지 분석과 검색은 AI 내부에서 제공하고 BE 호출부는 별도로 연결한다.
 
 | 내부 경로 | BE 메서드 | 현재 동작 |
 | --- | --- | --- |
 | GET /health | 없음 | 프로세스가 동작하면 200. 모델 준비 여부는 검사하지 않는다. |
 | GET /v1/health/database | 내부 상태 확인 | Bearer 인증 후 DB와 pgvector 조회 가능 여부 확인. 미설정 또는 장애 시 503 |
 | POST /v1/embeddings | embed | 로컬 모델 활성화 시 벡터 반환 |
+| POST /v1/search | 내부 근거 검색 | [질문별 검색 전략과 반환 필드](retrieval.md) |
 | POST /v1/answer | answer | RagService 연결 전 503 |
 | POST /v1/analyze | analyze | 기본 규칙 분석기로 공지 정보 추출 |
 
-세 POST 요청은 JSON 본문을 사용한다. `/v1` 경로는 `Authorization: Bearer <AI_API_KEY>` 헤더를 사용한다. 내부망 또는 HTTPS로 연결한다. 앱 로그에는 경로, 상태 코드, 처리 시간과 오류 종류만 남긴다. URL에 키나 질문을 넣지 않는다.
+모든 POST 요청은 JSON 본문을 사용한다. `/v1` 경로는 `Authorization: Bearer <AI_API_KEY>` 헤더를 사용한다. 내부망 또는 HTTPS로 연결한다. 앱 로그에는 경로, 상태 코드, 처리 시간과 오류 종류만 남긴다. URL에 키나 질문을 넣지 않는다.
 
 ## 임베딩
 
