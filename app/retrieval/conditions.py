@@ -1,6 +1,7 @@
 """Explicit search constraints. A missing field is not a negative match."""
 
 import re
+import unicodedata
 from datetime import date
 from typing import Literal
 
@@ -8,6 +9,7 @@ from pydantic import Field
 
 from app.analysis.dates import application_window
 from app.analysis.notice import CATEGORIES, fields
+from app.retrieval.eligibility import RESTRICTION, Eligibility, Selection, parse
 from app.schemas import Contract
 
 Route = Literal["single", "list", "compare", "document"]
@@ -22,6 +24,11 @@ class QueryInfo(Contract):
     grades: list[int] = Field(default_factory=list)
     departments: list[str] = Field(default_factory=list)
     enrollment: list[str] = Field(default_factory=list)
+    excluded_grades: list[int] = Field(default_factory=list)
+    excluded_departments: list[str] = Field(default_factory=list)
+    excluded_enrollment: list[str] = Field(default_factory=list)
+    verify_eligibility: bool = False
+    undecided: list[str] = Field(default_factory=list)
     category: str | None = None
     open_only: bool = False
 
@@ -53,18 +60,21 @@ def _terms(q: str) -> list[str]:
     return sorted(set(re.findall(r"(?<!\d)[12]학기|하계|동계", q)))
 
 
-def _grades(q: str) -> list[int]:
-    return sorted({int(x) for x in re.findall(r"(?<!\d)([1-6])학년(?!도)", q)})
-
-
-def _departments(text: str) -> list[str]:
-    return sorted(
-        set(re.findall(r"(?<![가-힣])([가-힣]{2,16}(?:학과|학부))(?!목)", text))
-    )
-
-
-def _enrollment(q: str) -> list[str]:
-    return sorted(set(re.findall(r"재학생|휴학생|졸업생|신입생", q)))
+def _calendar(text: str):
+    """Do not turn date endpoints or negated semesters into exact filters."""
+    years, terms = _years(text), _terms(text)
+    compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    unknown = []
+    if re.search(
+        r"(?:20\d{2}(?:학년도|년도|년)?|[12]학기|하계|동계|여름|겨울)(?:[은는을를이가])?(?:부터|까지|이상|이하|초과|미만|[~∼–]|제외|빼고|말고|아닌|이외)",
+        compact,
+    ):
+        if years:
+            unknown.append("years")
+        if terms:
+            unknown.append("terms")
+        return [], [], unknown
+    return years, terms, unknown
 
 
 def extract(text: str, route: Route, multi: bool) -> QueryInfo:
@@ -74,14 +84,34 @@ def extract(text: str, route: Route, multi: bool) -> QueryInfo:
     ]
     if multi and route == "single" and re.search(r"[?？].+[?？]|두군데|양쪽|각학교", q):
         route = "compare"
+    criteria = parse(text)
+    slots = {}
+    years, terms, undecided = _calendar(text)
+    for key, selection in vars(criteria).items():
+        if selection.unknown:
+            undecided.append(key)
+        elif selection.included or selection.excluded:
+            slots[key] = sorted(selection.included)
+            slots["excluded_" + key] = sorted(selection.excluded)
+    # A negative answer can be the most relevant evidence for a yes/no question.
+    verify = bool(
+        slots
+        and re.search(
+            r"(?:되나|되니|돼|가능할까|가능한가|가능해|가능하|대상인|대상이야|자격이있|할수있|가능[?])",
+            q,
+        )
+        and not re.search(
+            r"목록|리스트|모두|전부|골라|추려|나열|모아|찾아|추천|뭐뭐|어떤|무엇", q
+        )
+    )
     return QueryInfo(
         route=route,
         intents=[route, *tags] if multi else [route],
-        years=_years(text),
-        terms=_terms(text),
-        grades=_grades(q),
-        departments=_departments(text),
-        enrollment=_enrollment(q),
+        years=years,
+        terms=terms,
+        **slots,
+        undecided=undecided,
+        verify_eligibility=verify,
         category=next((k for k, v in CATEGORIES if re.search(v, q)), None),
         open_only=bool(
             re.search(
@@ -90,6 +120,24 @@ def extract(text: str, route: Route, multi: bool) -> QueryInfo:
             )
         ),
     )
+
+
+def _target(body: str) -> Eligibility:
+    label = fields(body).get("target", "")
+    target = parse(label)
+    # Examine restrictions outside the extracted field too. In particular,
+    # an exception line can repeat the exact words of the positive target.
+    remainder = body.replace(label, "", 1) if label else body
+    for line in remainder.splitlines():
+        if not RESTRICTION.search("".join(line.split())):
+            continue
+        for key, restriction in vars(parse(line)).items():
+            slot = getattr(target, key)
+            if restriction.unknown or slot.included.intersection(restriction.excluded):
+                slot.unknown = True
+            else:
+                slot.excluded.update(restriction.excluded)
+    return target
 
 
 def check(
@@ -102,24 +150,27 @@ def check(
             checks[key] = bool(set(requested).intersection(found)) if found else None
 
     heading = title.replace(" ", "")
-    compare("years", info.years, _years(title))
-    compare("terms", info.terms, _terms(title))
+    years, terms, _ = _calendar(title)
+    compare("years", info.years, years)
+    compare("terms", info.terms, terms)
     if info.category:
         checks["category"] = (
             True
             if any(k == info.category and re.search(v, heading) for k, v in CATEGORIES)
             else None
         )
-    if info.grades or info.departments or info.enrollment:
-        target = fields(body).get("target", "")
-        # Ranges, exceptions and negative requirements need separate reasoning.
-        if re.search(
-            r"이상|이하|미만|제외|불가|이외|아닌|[~∼～,·/\-]|부터|까지", target
-        ):
-            target = ""
-        compare("grades", info.grades, _grades(target.replace(" ", "")))
-        compare("departments", info.departments, _departments(target))
-        compare("enrollment", info.enrollment, _enrollment(target))
+    for key in info.undecided:
+        checks[key] = None
+    target = None
+    for key in ("grades", "departments", "enrollment"):
+        include = getattr(info, key)
+        exclude = getattr(info, "excluded_" + key)
+        if include or exclude:
+            if target is None:
+                target = _target(body)
+            checks[key] = Selection(set(include), set(exclude)).compare(
+                getattr(target, key)
+            )
     if info.open_only:
         checks["open"] = None
         # Never infer the posting year from the server clock.

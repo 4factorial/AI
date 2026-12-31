@@ -96,7 +96,7 @@ class Retriever:
             response.understanding = info
         if self.analyzer.mode in ("conditions", "multi") and info is not None:
             hits = await asyncio.to_thread(_checked, info, hits)
-            response.hits = _prioritize(hits)[: plan.limit]
+            response.hits = _prioritize(hits, info)[: plan.limit]
         if self.mode == "off":
             return response
         if not self._enabled(plan) or len(hits) < 2:
@@ -122,7 +122,7 @@ class Retriever:
                 hit.model_copy(update={"rerank_score": float(value)})
                 for hit, value in ordered
             ]
-            response.hits = _prioritize(rescored)[: plan.limit]
+            response.hits = _prioritize(rescored, info)[: plan.limit]
             response.rerank_status = "applied"
         except Exception as exc:  # noqa: BLE001 - isolate optional model failures
             logger.warning("Reranking failed type=%s", type(exc).__name__)
@@ -183,5 +183,18 @@ def _checked(info: QueryInfo, hits: list[Evidence]) -> list[Evidence]:
     ]
 
 
-def _prioritize(hits: list[Evidence]) -> list[Evidence]:
-    return sorted(hits, key=lambda h: False in (h.condition_checks or {}).values())
+def _prioritize(hits: list[Evidence], info: QueryInfo | None) -> list[Evidence]:
+    if info is None:
+        return hits
+
+    def conflict(hit: Evidence) -> bool:
+        return any(
+            value is False
+            and not (
+                info.verify_eligibility
+                and key in {"grades", "departments", "enrollment"}
+            )
+            for key, value in (hit.condition_checks or {}).items()
+        )
+
+    return sorted(hits, key=conflict)
