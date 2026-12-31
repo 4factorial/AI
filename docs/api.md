@@ -10,7 +10,7 @@ BE가 이미 호출하는 경로는 임베딩뿐이다. 답변과 공지 분석 
 | GET /v1/health/database | 내부 상태 확인 | Bearer 인증 후 DB와 pgvector 조회 가능 여부 확인. 미설정 또는 장애 시 503 |
 | POST /v1/embeddings | embed | 로컬 모델 활성화 시 벡터 반환 |
 | POST /v1/answer | answer | RagService 연결 전 503 |
-| POST /v1/analyze | analyze | RagService 연결 전 503 |
+| POST /v1/analyze | analyze | 기본 규칙 분석기로 공지 정보 추출 |
 
 세 POST 요청은 JSON 본문을 사용한다. `/v1` 경로는 `Authorization: Bearer <AI_API_KEY>` 헤더를 사용한다. 내부망 또는 HTTPS로 연결한다. 앱 로그에는 경로, 상태 코드, 처리 시간과 오류 종류만 남긴다. URL에 키나 질문을 넣지 않는다.
 
@@ -37,6 +37,8 @@ BE에 `EMBEDDING_BASE_URL=http://127.0.0.1:8001/v1`(같은 머신 기준), `EMBE
 질문은 양 끝 공백 제거 후 1~1,000자다. BE가 한국 시간 기준 날짜를 보낸다. 당일 시각 비교를 위한 입력은 아직 정하지 않았다. `notice_ids`에는 BE의 `public.notice_analyses.id`를 넣는다. BE가 원문 URL 조회와 시간 측정을 담당한다. 근거가 없으면 빈 배열을 반환한다. 위 응답은 가상 사례다.
 
 ## 공지 분석
+
+[구조화 기준과 일괄 분석 방법](notice-analysis.md)을 참고한다. 이 API는 결과만 반환하며 DB에 저장하지 않는다.
 
 ```json
 {"title":"가상 장학금 모집","body":"12월 31일 13시 마감","posted_date":"2026-12-29","attachment_text":null}
