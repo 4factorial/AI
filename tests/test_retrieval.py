@@ -509,3 +509,67 @@ async def test_query_api_conditions_and_conflict_order(
             )
             assert r["rerank_status"] == "fallback"
             assert [x["analysis_id"] for x in r["hits"]] == [82]
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["conditions", "multi"])
+@pytest.mark.parametrize(
+    ("question", "first", "second", "key"),
+    [
+        ("1~4학년 대상 가상 행사 목록", "2학년", "5학년", "grades"),
+        ("휴학생 제외 가상 행사 목록", "재학생", "휴학생", "enrollment"),
+        ("2학년 가상 행사 목록", "2학년", "2학년 지원 금지", "grades"),
+    ],
+)
+async def test_eligibility_before_final_limit(
+    indexed, test_url, mode, question, first, second, key
+):
+    with psycopg.connect(test_url) as db:
+        for notice, target in [("a", first), ("b", second)]:
+            db.execute(
+                "UPDATE crawl.chunks SET body=%s WHERE notice_id=%s AND source_id='kau-main'",
+                ("가상 행사\n신청 대상: " + target, notice),
+            )
+    model = Mock()
+    # Force the conflicting notice ahead of the eligible one before condition checks.
+    model.score.side_effect = lambda _, docs: [
+        float(doc.endswith(second)) for doc in docs
+    ]
+    async with indexed.pool:
+        service = Retriever(
+            indexed, None, reranker=model, mode="adaptive", query_mode=mode
+        )
+        request = SearchRequest(question=question, limit=1)
+        result = await service.search(request)
+        assert result.rerank_status == "applied"
+        assert [h.analysis_id for h in result.hits] == [71]
+        assert result.hits[0].condition_checks[key] is True
+        both = await service.search(request.model_copy(update={"limit": 2}))
+        assert both.hits[1].condition_checks[key] is False
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["conditions", "multi"])
+async def test_explanation_keeps_negative_evidence_but_list_prefers_matches(
+    indexed, test_url, mode
+):
+    with psycopg.connect(test_url) as db:
+        db.execute("""UPDATE crawl.chunks SET body='가상 장학금 신청 대상: 3학년 이상'
+                        WHERE notice_id='a'""")
+        db.execute("""UPDATE crawl.chunks SET body='가상 신청 대상: 2학년'
+                        WHERE notice_id='b'""")
+    async with indexed.pool:
+        service = Retriever(indexed, None, query_mode=mode)
+        explanation = await service.search(
+            SearchRequest(question="가상 장학금 2학년도 되나요?")
+        )
+        assert explanation.understanding.verify_eligibility
+        assert explanation.hits[0].analysis_id == 71
+        assert explanation.hits[0].condition_checks["grades"] is False
+        listing = await service.search(
+            SearchRequest(question="2학년 대상 가상 장학금 목록")
+        )
+        assert not listing.understanding.verify_eligibility
+        assert listing.hits[0].analysis_id == 82

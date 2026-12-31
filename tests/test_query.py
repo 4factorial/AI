@@ -67,9 +67,9 @@ def test_terms_do_not_create_grade_constraints():
         ("2학년 재학생", True),
         ("3학년 재학생", False),
         ("모든 학생", None),
-        ("2학년 제외", None),
-        ("2학년 이상", None),
-        ("1~4학년", None),
+        ("2학년 제외", False),
+        ("2학년 이상", True),
+        ("1~4학년", True),
     ],
 )
 def test_grade_check(target, expected):
