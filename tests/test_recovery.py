@@ -1,0 +1,328 @@
+from datetime import date
+from pathlib import Path
+from unittest.mock import Mock
+
+import psycopg
+import pytest
+from httpx import ASGITransport, AsyncClient
+from psycopg.types.json import Jsonb
+
+from app.db.pool import Database
+from app.main import create_app
+from app.reasoning.context import Context, Passage, adjacent, read_context
+from app.reasoning.engine import ReasonRequest
+from app.reasoning.recovery import canonical
+from app.reasoning.recovery_dates import infer_year, normalize
+from app.reasoning.service import reason, resolve, targets
+from app.retrieval.service import Retriever
+from app.retrieval.store import Evidence
+
+
+def seed(body="첫 번째 부분", **fields):
+    values = {
+        "analysis_id": 71,
+        "notice_id": "a",
+        "title": "가상 강좌",
+        "board": "general",
+        "notice_url": "https://example.org/notice",
+        "source_url": "https://example.org/notice",
+        "chunk_id": "part",
+        "locator": "body",
+        "body": body,
+        "origin": "notice",
+        "similarity": None,
+        "bm25": 1,
+        "score": 1,
+    }
+    return Evidence(**(values | fields))
+
+
+def request(question="신청 마감까지 며칠?", **kw):
+    return ReasonRequest(
+        question=question, today=date(2027, 1, 3), targets=["가상 강좌"], **kw
+    )
+
+
+@pytest.mark.parametrize(
+    "raw,posted,title,year",
+    [
+        ("1/6(수)", "2026-12-28", "2027학년도 1학기", 2027),
+        ("12/30", "2027-01-02", "2026학년도 동계", 2026),
+        ("1/6(월)", "2026-12-28", "2027학년도 1학기", None),
+        ("1/6", None, "2027학년도", None),
+        ("1/6", "2027-01-02", "2021학년도", None),
+        ("2/29", "2027-01-02", "", None),
+        ("2/29", "2028-01-02", "", 2028),
+        ("8/20", "2027-01-02", "", None),
+        ("1/6", "bad-date", "", None),
+        ("1/6", "2027-01-02", "2026학년도와 2027학년도", None),
+        ("2025-01-06", "2027-01-02", "", None),
+    ],
+)
+def test_inference_uses_posted_date_not_current_year(raw, posted, title, year):
+    assert infer_year(raw, posted, title) == year
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("신청 기한: 1/6 15:00", "신청 기한: 2027.1/6 15:00"),
+        ("지원기한: 1월 6일(수) 오후 15시", "지원기한: 2027년1월 6일(수) 15시"),
+        ("수강신청기간: 1/6 15:00", "수강신청기간: 1/6 15:00"),
+        ("신청 기간: 2027.1.3 ~ 6(수)", "신청 기간: 2027.1.3 ~ 6일(수)"),
+        ("신청기한: 1/6(월)", "신청기한: 1/6(월)"),
+    ],
+)
+def test_date_normalization(raw, expected):
+    body, _ = normalize(raw, "가상", "2026-12-28", years=True, flexible=True)
+    assert body == expected
+
+
+@pytest.mark.parametrize(
+    "formal,short",
+    [
+        ("숙명여자대학교", "숙대"),
+        ("서울과학기술대학교", "서울과기대"),
+        ("성신여자대학교", "성신여대"),
+    ],
+)
+def test_alias_and_semester(formal, short):
+    assert canonical(formal) == short
+    req = ReasonRequest(
+        question=f"{formal} 2027학년도 겨울 학점교류 마감일", today="2027-01-01"
+    )
+    (name,) = targets(req, aliases=True)
+    winter = seed(title=f"2027학년도 동계 수강안내({short})")
+    summer = seed(title=f"2027학년도 하계 수강안내({short})")
+    assert resolve(name, [summer, winter], True) == winter
+    assert (
+        resolve(name, [winter, winter.model_copy(update={"analysis_id": 80})], True)
+        is None
+    )
+
+
+def test_adjacent_in_source_order_not_by_hash():
+    hit = seed("중간", chunk_id="bbb")
+    parts = [
+        Passage(key, "notice", hit.source_url, "body", body)
+        for key, body in [("aaa", "마지막"), ("zzz", "시작"), ("bbb", "중간")]
+    ]
+    ctx = Context(None, "시작 중간 마지막", parts)
+    assert [p.chunk_id for p in adjacent(hit, ctx)] == ["zzz", "bbb", "aaa"]
+
+
+def test_adjacent_never_crosses_attachment_urls():
+    hit = seed(origin="attachment", locator="3")
+    parts = [
+        Passage(k, "attachment", url, loc, "본문")
+        for k, url, loc in [
+            ("part", hit.source_url, "3"),
+            ("other", "other", "2"),
+            ("next", hit.source_url, "4"),
+            ("far", hit.source_url, "7"),
+        ]
+    ]
+    assert [x.chunk_id for x in adjacent(hit, Context(None, "", parts))] == [
+        "part",
+        "next",
+    ]
+
+
+@pytest.mark.anyio
+async def test_success_skips_expansion():
+    svc = Mock()
+    r = await reason(
+        svc, request(), initial=[seed("신청 마감: 2027-01-06")], recovery="adaptive"
+    )
+    assert r.value == 3 and "recovery" not in r.model_dump()
+    svc.database.repository.assert_not_called()
+
+
+@pytest.fixture
+def database(settings, test_url):
+    with psycopg.connect(test_url) as db:
+        db.execute((Path(__file__).parent / "fixtures" / "database.sql").read_text())
+        db.execute(
+            "UPDATE crawl.notices SET title='가상 강좌', source_url=%s, published_at='2026-12-28',payload=%s WHERE notice_id='a'",
+            (
+                seed().notice_url,
+                Jsonb({"content": "첫 번째 부분 신청 기한: 1/6(수) 오후 15시까지"}),
+            ),
+        )
+        db.execute(
+            "UPDATE crawl.chunks SET body=%s,source_url=%s,origin='notice',locator='body' WHERE notice_id='a'",
+            (seed().body, seed().source_url),
+        )
+        db.execute("""INSERT INTO crawl.chunks VALUES
+        ('kau-main','a','zz','notice','https://example.org/notice','body','신청 기한: 1/6(수) 오후 15시까지','h1'),
+        ('kau-main','a','file','attachment','https://example.org/forms','9','추천 마감: 2027-01-09 17:00','h2')""")
+    return Database(settings)
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_parent_recovery_and_trace(database):
+    async with database.pool:
+        svc = Retriever(database, None)
+        hit = seed()
+        baseline = await reason(svc, request(), initial=[hit])
+        assert baseline.status == "insufficient" and not baseline.recovery
+        r = await reason(svc, request(), initial=[hit], recovery="adaptive")
+        assert (r.value, r.status) == (3, "computed")
+        assert r.evidence == [hit] and r.candidate_ids == [71]
+        assert (
+            r.recovery[-1].inferred_dates and "2027" in r.recovery[-1].inferred_dates[0]
+        )
+        assert r.recovery[-1].source_url == hit.notice_url
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_recommendation_is_not_student_deadline(database):
+    async with database.pool:
+        svc = Retriever(database, None)
+        q = request("소속 대학 추천 마감까지 며칠?")
+        result = await reason(svc, q, initial=[seed()], recovery="adaptive")
+        assert result.value == 6
+        assert [(s.chunk_id, s.locator, s.origin) for s in result.recovery] == [
+            ("file", "9", "attachment")
+        ]
+        r = await reason(
+            svc,
+            q.model_copy(update={"origin": "notice"}),
+            initial=[seed()],
+            recovery="adaptive",
+        )
+        assert r.status == "insufficient" and not r.recovery
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE crawl.notices SET status='privacy_review'",
+        "UPDATE crawl.chunks SET body='changed'",
+        "UPDATE crawl.notices SET category='academic'",
+        "DELETE FROM public.notice_analyses",
+    ],
+)
+async def test_live_anchor_revalidation(database, test_url, change):
+    with psycopg.connect(test_url) as db:
+        db.execute(change)
+    async with database.pool, database.repository() as repo:
+        assert await read_context(repo, seed(), None) is None
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_cross_origin_and_ambiguous_files(database, test_url):
+    with psycopg.connect(test_url) as db:
+        db.execute("""INSERT INTO crawl.chunks VALUES
+        ('kau-main','a','file2','attachment','https://example.org/other','1','추천 마감: 2027-01-10','h3')""")
+    async with database.pool:
+        async with database.repository() as repo:
+            assert await read_context(repo, seed(), "attachment") is None
+            ctx = await read_context(repo, seed(), "notice")
+            assert all(p.origin == "notice" for p in ctx.chunks)
+        r = await reason(
+            Retriever(database, None),
+            request("추천 마감까지 며칠?"),
+            initial=[seed()],
+            recovery="adaptive",
+        )
+        assert r.status == "insufficient"
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_endpoint_recovery_settings(database, settings):
+    app = create_app(settings.model_copy(update={"evidence_recovery": "adaptive"}))
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        payload = request("첫 번째 부분 추천 마감까지 며칠?").model_dump(mode="json")
+        assert (await client.post("/v1/reason", json=payload)).status_code == 401
+        r = (
+            (
+                await client.post(
+                    "/v1/reason",
+                    json=payload,
+                    headers={"Authorization": "Bearer test-only"},
+                )
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert r["value"] == 6 and r["recovery"][0]["locator"] == "9"
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_amount_requires_both_body_and_attachment(database, test_url):
+    anchor = seed("월 지원금: 3만원")
+    with psycopg.connect(test_url) as db:
+        db.execute(
+            "UPDATE crawl.notices SET payload=%s WHERE notice_id='a'",
+            (Jsonb({"content": anchor.body}),),
+        )
+        db.execute(
+            "UPDATE crawl.chunks SET body=%s WHERE notice_id='a' AND chunk_id='part'",
+            (anchor.body,),
+        )
+        db.execute(
+            "UPDATE crawl.chunks SET body='지급 기간: 4개월' WHERE notice_id='a' AND chunk_id='file'"
+        )
+    async with database.pool:
+        svc = Retriever(database, None)
+        q = request("지원금 총액은?")
+        r = await reason(svc, q, initial=[anchor], recovery="adaptive")
+        assert (r.value, r.unit) == (120000, "원")
+        assert [x.origin for x in r.recovery] == ["notice", "attachment"]
+        assert r.recovery[-1].source_url == "https://example.org/forms"
+        restricted = await reason(
+            svc,
+            q.model_copy(update={"origin": "notice"}),
+            initial=[anchor],
+            recovery="adaptive",
+        )
+        assert restricted.status == "insufficient"
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_attachment_anchor_prefers_host_deadline(database, test_url):
+    with psycopg.connect(test_url) as db:
+        db.execute(
+            "UPDATE crawl.chunks SET body='신청기한: 1/9(토)' WHERE notice_id='a' AND chunk_id='file'"
+        )
+    anchor = seed(
+        "신청기한: 1/9(토)",
+        chunk_id="file",
+        origin="attachment",
+        locator="9",
+        source_url="https://example.org/forms",
+    )
+    async with database.pool:
+        svc = Retriever(database, None)
+        r = await reason(svc, request(), initial=[anchor], recovery="adaptive")
+        assert r.value == 3 and r.recovery[0].method == "parent"
+        only_file = await reason(
+            svc, request(origin="attachment"), initial=[anchor], recovery="adaptive"
+        )
+        assert only_file.value == 6 and only_file.recovery[0].origin == "attachment"
+
+
+@pytest.mark.anyio
+async def test_semester_word_boundary():
+    q = ReasonRequest(
+        question="2027학년도 1학기 한국해양대학교 학점교류 수업 전체 기간은 총 며칠?",
+        today=date(2027, 1, 3),
+    )
+    hit = seed(
+        "신청기한: 2027-01-09\n수업 기간: 2027-03-02 ~ 2027-03-05",
+        title="2027학년도 1학기 학점교류 수강안내(한국해양대)",
+    )
+    r = await reason(Mock(), q, initial=[hit], recovery="adaptive")
+    assert r.value == 4 and r.unit == "일"
