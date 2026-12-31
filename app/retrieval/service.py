@@ -165,7 +165,12 @@ class Retriever:
         )
 
     def candidate_limit(self, plan: Plan) -> int:
-        if not self._enabled(plan):
+        # Condition ranking still needs candidates before the final cutoff,
+        # even when BGE is disabled (especially for a requested limit of one).
+        if not self._enabled(plan) and not (
+            self.analyzer.mode in {"conditions", "multi"}
+            and plan.strategy in {"list", "compare"}
+        ):
             return plan.limit
         depth = (
             self.candidates

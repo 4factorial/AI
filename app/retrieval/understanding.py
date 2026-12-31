@@ -145,6 +145,8 @@ class QueryAnalyzer:
             route = "document"
         if self.mode in ("conditions", "multi"):
             info = extract(text, route, self.mode == "multi")
+            if info.verify_eligibility and rule_route(text) == "list":
+                info.verify_eligibility = False
         else:
             info = QueryInfo(route=route, intents=[route])
         if fallback:
