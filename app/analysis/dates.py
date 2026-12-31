@@ -105,19 +105,25 @@ EXTENSION = re.compile(
 )
 
 
+def _skip_duration(tail: str) -> str:
+    """Consume a duration before interpreting amendments or alternatives."""
+    note = re.compile(r"^(?:까지)?[.,/·;:※]*[(\[]?(?:총)?\d+일간[)\]]?[.,/·;:※]*")
+    while match := note.match(tail):
+        tail = tail[match.end() :]
+    return tail
+
+
 def _check_closing_tail(tail: str) -> None:
     """Do not select a date if its own field still offers alternatives."""
     if NEXT_SECTION.match(tail):
         return
     rest = tail.removeprefix("까지").lstrip(".,/·;:([※")
-    # A duration is not a second date. Still check what follows the note.
-    duration = re.match(r"(?:총)?\d+일간", rest)
-    if duration:
-        rest = rest[duration.end() :].lstrip(")]·.,/;:([※")
     if (
         re.match(
             r"또는|혹은|및(?=\d)|아니면|미정|변경예정|or(?=\d)", rest, re.IGNORECASE
         )
+        or EXTENSION.match(rest)
+        or AMENDMENT.match(rest)
         or DASH.match(rest)
         or DAY.match(rest)
         or SHORT_DAY.match(rest)
@@ -128,6 +134,8 @@ def _check_closing_tail(tail: str) -> None:
 
 def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
     """Only an explicit, later replacement can supersede a deadline."""
+    if strict:
+        tail = _skip_duration(tail)
     if AMENDMENT.match(tail):
         raise ValueError("ambiguous amendment")
     marker = EXTENSION.match(tail)
@@ -140,6 +148,7 @@ def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
         raise ValueError("missing extension date")
     new, remaining = point(value, old.at.date(), old)
     if strict:
+        remaining = _skip_duration(remaining)
         _check_closing_tail(remaining)
     if new.at.date() < old.at.date() or (
         new.at.date() == old.at.date()
