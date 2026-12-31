@@ -41,6 +41,10 @@ curl -fsS http://127.0.0.1:8001/v1/search \
   --json '{"question":"신청 가능한 교내 공모전 목록","board":"general"}'
 ```
 
+### 질문 의도 및 검색 조건
+
+`QUERY_MODE=off`는 기존 검색을 유지한다. 규칙만 쓸 때는 `rules`, 조건 대조와 다중 의도를 함께 사용할 때는 `multi`를 선택한다. 형태소 분석은 별도 의존성 그룹 `morphology`가 필요하다. [설정, 응답, 500문항 실험 결과](docs/query-understanding.md)를 참고한다.
+
 ### BGE 재정렬
 
 기본값은 `RERANKER_MODE=off`다. 로컬 DB와 인증 키를 설정한 뒤 아래 명령으로 고정 후보 수를 시험할 수 있다. Qwen3를 함께 쓰려면 위의 임베딩 모델도 준비하고 `LOCAL_EMBEDDINGS=true`를 설정한다.
