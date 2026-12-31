@@ -104,7 +104,7 @@ def reference(text: str) -> datetime | None:
 
 DAY_OFFSETS = {"어제": -1, "오늘": 0, "내일": 1, "모레": 2}
 CLOCK = re.compile(
-    r"(?<![\d:])(오전|오후)?(\d{1,2})(?::(\d{2})|시(?:(\d{1,2})분)?)(?![\d:간])"
+    r"(?<![\d:])(오전|오후)?(\d{1,2})(?::(\d{2})|시(?:(\d{1,2})분|(반))?)(?![\d:간반분초])"
 )
 
 
@@ -130,14 +130,14 @@ def availability_reference(
         return target, None if offset else at
     if len(clocks) != 1:
         raise Uncertain
-    ampm, h, minute, korean = clocks[0]
+    ampm, h, minute, korean, half = clocks[0]
     hour = int(h)
     if ampm:
         if not 1 <= hour <= 12:
             raise Uncertain
         hour = hour % 12 + (12 if ampm == "오후" else 0)
     try:
-        return target, time(hour, int(minute or korean or 0))
+        return target, time(hour, 30 if half else int(minute or korean or 0))
     except ValueError as exc:
         raise Uncertain from exc
 
@@ -173,10 +173,14 @@ def temporal(
             raise Uncertain
         return max(0, days - 1), "일"
     if re.search("며칠|몇일|몇분|몇시간", q):
-        if "기간" in q and not re.search("시작|마감|종료|개강|종강|기한|까지", q):
-            start, end = (course if re.search("수업|강의|수학|교육", q) else window)(
-                hit, today
-            )
+        # Count a complete interval before resolving a single countdown endpoint.
+        both = re.search(r"(?:시작|개시|개강).{0,20}(?:마감|종료|종강|끝|기한)", q)
+        period = "기간" in q and not re.search("시작|마감|종료|개강|종강|기한|까지", q)
+        if both or period:
+            use_course = re.search(
+                "수업|강의|수학|교육|개강|종강", q
+            ) and not re.search("신청|접수|등록", q)
+            start, end = (course if use_course else window)(hit, today)
             if not start or not end or "몇분" in q or "몇시간" in q:
                 raise Uncertain
             span = (end.at.date() - start.at.date()).days
