@@ -28,6 +28,7 @@ BOUNDARY = re.compile(
 )
 ASK = re.compile(
     r"마감|기한|며칠|언제|얼마|몇\s*(?:명|시|원|분)|남았|총액|합계|기간|시한"
+    r"|알려|궁금|어디|어떻게|무엇|뭐|방법|절차|접수처|장소|자격|서류|문의처"
 )
 FOLLOW_UP = re.compile(
     r"^(?:몇\s*(?:분|시간|일|원|명)|며칠|(?:개강|종강|신청|접수|마감)\s*(?:후|전|다음|이후|이전))"
@@ -56,8 +57,11 @@ def clauses(question: str, *, one_target: bool) -> list[str]:
         elif mark in ("?", "？"):
             if one_target and FOLLOW_UP.match(right):
                 continue
-        elif not ASK.search(left):
+        elif mark == "및" and not ASK.search(left):
+            # A noun list such as "신청 및 접수 기간" is a single request.
             continue
+        # Independent connectives (그리고, 또, 또한) can follow a non-numeric
+        # request. Do not assume the first subject owns the second deadline.
         parts.append(question[start : boundary.start()].strip())
         start = boundary.end()
     parts.append(question[start:].strip())
