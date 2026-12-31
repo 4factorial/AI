@@ -583,3 +583,58 @@ async def test_course_duration_takes_precedence_over_mentioned_endpoints():
         ],
     )
     assert (r.selected_ids, r.operands, r.unit) == ([2], {1: 22, 2: 26}, "일")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "clock,expected",
+    [
+        ("오후 5시 반", []),
+        ("17시 15분", [1]),
+        ("오후 5시 16분", []),
+        ("17:15", [1]),
+        ("오후 5시", [1]),
+        ("오후 5시 20분 3초", None),
+        ("17:15:30", None),
+        ("오후 5시 60분", None),
+        ("오후 5시 10분 반", None),
+    ],
+)
+async def test_compound_clock_not_truncated(clock, expected):
+    req = ReasonRequest(
+        question=f"내일 {clock}에 신청 가능한 행사 목록", today="2027-12-31"
+    )
+    r = await reason(
+        Mock(), req, initial=[hit("신청 기간: 2027-12-01 ~ 2028-01-01 17:15")]
+    )
+    if expected is None:
+        assert r.status == "partial" and r.unresolved_ids == [1]
+    else:
+        assert r.status == "computed" and r.selected_ids == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "q,days",
+    [
+        ("신청 시작부터 마감까지 기간은 총 며칠?", 11),
+        ("접수 시작부터 종료까지 며칠이야?", 11),
+        ("신청 시작일부터 마감일까지 양끝 제외 며칠?", 9),
+        ("개강일부터 종강일까지 며칠이야?", 6),
+        ("수업 시작부터 끝까지 총 며칠?", 6),
+        ("신청 기간 시작까지 며칠 남았어?", 9),
+        ("신청 기간 마감까지 며칠 남았어?", 19),
+    ],
+)
+async def test_full_period_is_not_a_countdown(q, days):
+    req = ReasonRequest(question=q, today="2027-03-01", targets=["초록 캠프"])
+    r = await reason(
+        Mock(),
+        req,
+        initial=[
+            hit(
+                "신청 기간: 2027-03-10 ~ 2027-03-20\n수업 기간: 2027-04-01 ~ 2027-04-06"
+            )
+        ],
+    )
+    assert (r.status, r.value, r.unit) == ("computed", days, "일")
