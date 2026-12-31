@@ -110,6 +110,10 @@ def _check_closing_tail(tail: str) -> None:
     if NEXT_SECTION.match(tail):
         return
     rest = tail.removeprefix("까지").lstrip(".,/·;:([※")
+    # A duration is not a second date. Still check what follows the note.
+    duration = re.match(r"(?:총)?\d+일간", rest)
+    if duration:
+        rest = rest[duration.end() :].lstrip(")]·.,/;:([※")
     if (
         re.match(
             r"또는|혹은|및(?=\d)|아니면|미정|변경예정|or(?=\d)", rest, re.IGNORECASE
