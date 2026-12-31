@@ -159,6 +159,11 @@ def _is_course(fragment: str, default: bool = False) -> bool:
         return labels[-1] in {"수업", "강의", "수학", "교육"}
     if re.search("마감|기한|시한|지각", fragment):
         return False
+    # For "수업 전체 기간", use the last schedule noun when modifiers
+    # separate it from the period. An explicit deadline above takes precedence.
+    nouns = re.findall("신청|접수|등록|모집|지원|제출|수업|강의|수학|교육", fragment)
+    if nouns:
+        return nouns[-1] in {"수업", "강의", "교육", "수학"}
     return default
 
 
@@ -179,7 +184,12 @@ def _endpoint(
 def _period_days(q: str, hit: Evidence, today: date) -> int | None:
     # Each side may refer to a different schedule. Only an omitted subject
     # inherits the left side's schedule ("수업 시작부터 종료까지").
-    text = re.sub(r"양끝(?:을|은|도)?(?:제외|포함)?", "", q)
+    qualifiers = set(re.findall(r"양끝(?:날짜|날)?(?:을|은|도|를)?(제외|포함)", q))
+    if len(qualifiers) > 1:
+        raise Uncertain
+    text = re.sub(r"양끝(?:날짜|날)?(?:을|은|도|를)?(?:제외|포함)?", "", q)
+    excluded = 0
+    include_default = True
     bounds = re.search(r"(.+?)(?:부터|[~∼])(.+?)까지", text)
     between = re.search(
         r"(.+?(?:마감|기한|종강|종료|시작|개강)(?:일|날짜)?(?:다음날)?)(?:과|와)(.+?)사이",
@@ -188,27 +198,26 @@ def _period_days(q: str, hit: Evidence, today: date) -> int | None:
     if bounds or between:
         left, right = (bounds or between).groups()
         if left.endswith(("오늘", "지금", "현재")):
-            # Relative to the caller's date, not an inclusive course duration.
-            return None
-        start = _endpoint(left, hit, today)
+            if not qualifiers:
+                return None  # Plain countdown uses the caller's date/time.
+            start = Point(datetime.combine(today, time(), tzinfo=KST), False)
+        else:
+            start = _endpoint(left, hit, today)
         end = _endpoint(right, hit, today, default_course=_is_course(left))
-        excluded = (
-            2
-            if between and not bounds
-            else int("다음날" in left) + int("전날" in right)
-        )
+        excluded = int("다음날" in left) + int("전날" in right)
+        include_default = bool(bounds) or excluded > 0
     elif "기간" in text and not (
         OPENING.search(text) or CLOSING.search(text) or "까지" in text
     ):
         start, end = (course if _is_course(text) else window)(hit, today)
-        excluded = 0
     else:
         return None
     if not start or not end or end.at.date() < start.at.date():
         raise Uncertain
     if start.timed and end.timed and end.at < start.at:
         raise Uncertain
-    if re.search(r"양끝(?:을|은|도)?제외", q):
+    # Count relative to the named dates, honoring explicit inclusion first.
+    if "제외" in qualifiers or (not qualifiers and not include_default):
         excluded = 2
     return max(0, (end.at.date() - start.at.date()).days + 1 - excluded)
 
