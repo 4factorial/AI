@@ -136,7 +136,11 @@ async def reason(
     op = operation(compact(QUOTED.sub("", req.question)))
     single = op in ("date", "number")
     if linking != "off" and single:
-        pieces = clauses(base.question, one_target=len(names) == 1)
+        pieces = clauses(
+            base.question,
+            one_target=len(names) == 1,
+            titles=[*names, *(h.title for h in initial)],
+        )
         if len(pieces) > 1:
             # Run before exact-title matching: a single match cannot satisfy
             # the other clause, even when its title is quoted.

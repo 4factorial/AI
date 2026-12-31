@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from app.reasoning.engine import QUOTED
@@ -35,9 +36,28 @@ FOLLOW_UP = re.compile(
 )
 
 
-def clauses(question: str, *, one_target: bool) -> list[str]:
-    # Preserve offsets for the original titles used to match each subject.
-    masked = QUOTED.sub(lambda m: "X" * len(m[0]), question)
+def _mask_titles(question: str, titles: Iterable[str]) -> str:
+    """Mask literal spans while preserving the offsets used to slice the request."""
+    masked = list(QUOTED.sub(lambda m: "X" * len(m[0]), question))
+    # SearchRequest already normalizes Unicode. Match titles across spaces,
+    # just like the exact-title branch in reason().
+    offsets = [i for i, char in enumerate(question) if not char.isspace()]
+    text = "".join(question[i] for i in offsets)
+    for title in titles:
+        key = compact(title)
+        if not key:
+            continue
+        start = text.find(key)
+        while start >= 0:
+            lo = offsets[start]
+            hi = offsets[start + len(key) - 1] + 1
+            masked[lo:hi] = ["X"] * (hi - lo)
+            start = text.find(key, start + len(key))
+    return "".join(masked)
+
+
+def clauses(question: str, *, one_target: bool, titles: Iterable[str]) -> list[str]:
+    masked = _mask_titles(question, titles)
     parts = []
     start = 0
     for boundary in BOUNDARY.finditer(masked):
@@ -57,11 +77,11 @@ def clauses(question: str, *, one_target: bool) -> list[str]:
         elif mark in ("?", "？"):
             if one_target and FOLLOW_UP.match(right):
                 continue
-        elif mark == "및" and not ASK.search(left):
-            # A noun list such as "신청 및 접수 기간" is a single request.
+        elif not ASK.search(left) and (
+            mark == "및" or not re.search(r"신청|접수|문의|설명|확인|해줘", left)
+        ):
+            # A conjunction between two nouns is not a separate request.
             continue
-        # Independent connectives (그리고, 또, 또한) can follow a non-numeric
-        # request. Do not assume the first subject owns the second deadline.
         parts.append(question[start : boundary.start()].strip())
         start = boundary.end()
     parts.append(question[start:].strip())
