@@ -324,3 +324,135 @@ async def test_attachment_bonus_for_both_storage_formats(indexed):
             assert [h.score for h in result.hits] == pytest.approx([expected, expected])
             if question == "PDF":
                 assert all(h.origin == "attachment" for h in result.hits)
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_rerank_expands_before_limit_and_preserves_evidence(indexed):
+    model = Mock()
+    model.score.return_value = [-3.0, -1.0]
+    async with indexed.pool:
+        query = SearchRequest(question="가상", origin="attachment")
+        original = await Retriever(indexed, None).search(query)
+        assert len(original.hits) == 2
+        service = Retriever(indexed, None, reranker=model, mode="fixed")
+        result = await service.search(query.model_copy(update={"limit": 1}))
+        model.score.assert_called_once_with("가상", [h.body for h in original.hits])
+        assert result.plan.limit == 1
+        assert result.rerank_status == "applied"
+        assert result.hits == [
+            original.hits[1].model_copy(update={"rerank_score": -1.0})
+        ]
+        model.score.return_value = [0.0, 0.0]
+        tied = await service.search(query)
+        assert [h.analysis_id for h in tied.hits] == [
+            h.analysis_id for h in original.hits
+        ]
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_adaptive_rerank_skips_small_and_general_queries(indexed):
+    model = Mock()
+    model.score.return_value = [1.0, 2.0]
+    async with indexed.pool:
+        service = Retriever(indexed, None, reranker=model, mode="adaptive")
+        for query in [
+            SearchRequest(question="가상"),
+            SearchRequest(question="천문대 목록"),
+            SearchRequest(question="가상 목록", board="academic"),
+        ]:
+            assert (await service.search(query)).rerank_status == "skipped"
+        model.score.assert_not_called()
+        for question in ["가상 목록", "가상 비교"]:
+            result = await service.search(SearchRequest(question=question))
+            assert result.rerank_status == "applied"
+            assert len({h.analysis_id for h in result.hits}) == 2
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_bad_reranker_falls_back_to_original_order(indexed, caplog):
+    model = Mock()
+    async with indexed.pool:
+        service = Retriever(indexed, None, reranker=model, mode="fixed")
+        query = SearchRequest(question="가상", limit=1)
+        original = await Retriever(indexed, None).search(query)
+        bad = [
+            None,
+            [],
+            [1.0],
+            [1, 2, 3],
+            [None, 1],
+            [False, True],
+            [float("inf"), 1],
+            [1, float("nan")],
+            RuntimeError("private-text"),
+        ]
+        model.score.side_effect = bad
+        for _ in bad:
+            result = await service.search(query)
+            assert result.hits == original.hits
+            assert result.rerank_status == "fallback"
+        assert "private-text" not in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["off", "fixed"])
+async def test_rerank_api_contract(indexed, settings, mode):
+    model = Mock()
+    model.score.return_value = [0.1, 0.8]
+    app = create_app(
+        settings.model_copy(update={"reranker_mode": mode}), reranker=model
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        q = {"question": "가상", "limit": 1}
+        response = await client.post(URL, json=q, headers=AUTH)
+        assert response.status_code == 200
+        body = response.json()
+        assert len(body["hits"]) == 1
+        hit = body["hits"][0]
+        assert hit["similarity"] is None
+        if mode == "off":
+            model.score.assert_not_called()
+            assert "rerank_status" not in body and "rerank_score" not in hit
+        else:
+            assert body["rerank_status"] == "applied"
+            assert hit["rerank_score"] == 0.8
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_vector_rerank_after_release_and_live_filters(indexed, test_url):
+    encoder = Mock()
+    encoder.encode.return_value = [X]
+    async with indexed.pool:
+        async with indexed.repository() as repo:
+            for chunk in await repo.pending_chunks():
+                assert await repo.put_embedding(chunk, X)
+
+        class CheckPool:
+            def score(self, question, documents):
+                stats = indexed.pool.get_stats()
+                assert stats["pool_available"] == stats["pool_size"]
+                assert documents == ["가상 장학금", "가상 첨부 본문"]
+                return [-10.0, 1.0]
+
+        service = Retriever(indexed, encoder, reranker=CheckPool(), mode="fixed")
+        request = SearchRequest(question="PDF", limit=1)
+        result = await service.search(request)
+        assert result.rerank_status == "applied"
+        assert result.hits[0].analysis_id == 82
+        assert result.hits[0].score == pytest.approx(1.05)
+        assert result.hits[0].rerank_score == 1.0
+        with psycopg.connect(test_url) as db:
+            db.execute(
+                "UPDATE crawl.notices SET status='privacy_review' WHERE notice_id='b'"
+            )
+        filtered = await service.search(request)
+        assert filtered.rerank_status == "skipped"
+        assert [h.analysis_id for h in filtered.hits] == [71]
