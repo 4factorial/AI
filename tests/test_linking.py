@@ -224,3 +224,92 @@ async def test_api_uses_only_selected_board_and_eligible_notices(settings, test_
 async def test_adaptive_avoids_generic_or_excluded_subjects(q):
     result = await ask([notice(1, similarity=0.98, logit=3)], question=q)
     assert not result.evidence and not result.selected_ids
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["metadata", "adaptive"])
+@pytest.mark.parametrize(
+    ("requested", "actual"),
+    [
+        ("박물관", "과학관"),
+        ("[문화원]", "박물관"),
+        ("도서관", "중앙도서관"),
+        ("학생지원센터에서", "취업지원센터"),
+    ],
+)
+async def test_missing_agency_does_not_select_a_different_one(mode, requested, actual):
+    a = notice(1, f"[{actual}] 별빛 천체 관측 모집", similarity=0.99, logit=9)
+    result = await ask([a], mode, requested + " " + QUESTION)
+    assert result.status == "insufficient" and not result.evidence
+    assert result.selected_ids == [] and result.value is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("join", ["그리고", "또", "또한", "및"])
+@pytest.mark.parametrize("first", ["별빛 천체 관측", "「별빛 천체 관측」"])
+async def test_joined_deadlines_do_not_drop_second_request(first, join):
+    a = notice(1, "별빛 천체 관측")
+    b = notice(2, "우주 비행 훈련 안내")
+    q = f"{first} 신청 마감까지 며칠 남았고 {join} 우주 비행 훈련 마감까지 며칠 남았어?"
+    r = await ask([a, b], question=q)
+    assert r.evidence == [a, b]
+    assert r.status == "insufficient" and not r.selected_ids and r.value is None
+    partial = await ask([a], question=q)
+    assert partial.status == "insufficient" and not partial.selected_ids
+    assert partial.value is None
+
+
+@pytest.mark.anyio
+async def test_joined_fallback_does_not_reintroduce_wrong_agency():
+    a = notice(1, "[과학관] 별빛 천체 관측 신청 안내")
+    b = notice(2, "우주 비행 훈련 모집 안내")
+    r = await ask(
+        [a, b],
+        question="박물관 별빛 천체 관측 신청 마감은 언제야 그리고 우주 비행 훈련 마감은 언제야?",
+    )
+    assert a not in r.evidence
+    assert not r.selected_ids and r.status == "insufficient"
+
+
+@pytest.mark.anyio
+async def test_follow_up_is_not_an_independent_deadline():
+    a = notice(1, "별빛 천체 관측").model_copy(
+        update={"body": "신청 마감: 2028-04-02 10:00"}
+    )
+    q = "「별빛 천체 관측」 신청을 2028-04-02 09:30에 마치면 시한을 지킨 거야? 몇 분 차이지?"
+    r = await ask([a], question=q)
+    assert r.status == "computed" and r.value == 30 and r.unit == "분"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("query", "right", "wrong"),
+    [
+        ("2028 1학기", "2028학년도 1학기", "2027학년도 2학기"),
+        ("28년 1학기", "2028 1학기", "2027학년도 1학기"),
+        ("28학년도 겨울", "2028학년도 동계", "2028학년도 하계"),
+        ("2028 2학기", "28년 2학기", "2028 1학기"),
+        ("제 2차 모집", "2차", "12차"),
+        ("2차", "제2차", "1차"),
+        ("추가모집", "추가 모집", "재모집"),
+        ("재모집", "재 모집", "추가모집"),
+    ],
+)
+async def test_constraints_override_rank(query, right, wrong):
+    other = notice(1, f"{wrong} 별빛 천체 관측 참가자 모집", similarity=0.99, logit=8)
+    wanted = notice(2, f"{right} 별빛 천체 관측 참여자 모집", similarity=0.3, logit=-3)
+    q = f"{query} {QUESTION}"
+    r = await ask([other], question=q)
+    assert not r.evidence and r.status == "insufficient"
+    r = await ask([other, wanted], question=q)
+    assert r.selected_ids == [2] and r.value == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("marker", ["2차", "추가 모집", "재모집"])
+async def test_required_round_cannot_be_inferred_from_generic_title(marker):
+    r = await ask(
+        [notice(1, "별빛 천체 관측")],
+        question=f"별빛 천체 관측 {marker} 마감까지 며칠?",
+    )
+    assert r.status == "insufficient" and not r.evidence
