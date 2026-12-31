@@ -195,3 +195,148 @@ def test_seconds_and_explicit_midnight():
     r = analyze("접수기간: 2027-01-01 00:00:00 ~ 2027-01-10 18:00:30")
     assert r.application_start_has_time and r.application_end_has_time
     assert r.application_end_at.isoformat() == "2027-01-10T18:00:30+09:00"
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        " / 행사일시: 12.20 14:00",
+        ", 행사 일시 12.20 14:00",
+        " / 발표일: 12.18",
+        ", 대학 추천자 명단 제출기한: 12.20 18:00",
+    ],
+)
+def test_next_schedule_does_not_erase_application(suffix):
+    r = analyze("신청기간: 12.10~12.15" + suffix)
+    assert r.application_start_at.date() == date(2026, 12, 10)
+    assert r.application_end_at.date() == date(2026, 12, 15)
+    assert not r.application_end_has_time
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "대학 추천자 명단 제출기한",
+        "추천 대상자 명단 제출 마감",
+        "소속대학 추천 공문 제출기한",
+        "대학 추천자 명단 공문 제출기한",
+    ],
+)
+def test_recommendation_is_not_a_student_deadline(label):
+    admin = label + ": 12.20 18:00"
+    assert analyze(admin).application_end_at is None
+    r = analyze("학생 신청기간: 12.10~12.15\n" + admin)
+    assert r.application_end_at.day == 15
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "첨부 신청서를 작성하여 이메일 제출",
+        "붙임 양식을 작성 후 교무팀 방문 접수",
+        "별도 신청 페이지에서 온라인 접수",
+    ],
+)
+def test_complete_method_with_reference(method):
+    assert analyze("신청방법: " + method).application_method == method
+
+
+@pytest.mark.parametrize(
+    "reference", ["첨부 참조", "붙임 신청서 참고", "별도 안내", "첨부파일 참조"]
+)
+def test_reference_only_is_not_a_method(reference):
+    assert analyze("접수방법: " + reference).application_method is None
+    assert (
+        analyze("접수방법: " + reference, "접수방법: 방문 접수").application_method
+        == "방문 접수"
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "신청대상 재학생 신청기간 12월 31일까지",
+        "신청대상: 재학생 신청기간 12월 31일까지",
+        "신청 대상 재학생 / 신청 기간 12월 31일까지",
+    ],
+)
+def test_heading_boundaries_without_colons(body):
+    r = analyze(body)
+    assert r.target == "재학생"
+    assert r.application_end_at.day == 31
+
+
+def test_method_stops_at_colonless_heading():
+    r = analyze("지원 대상 학부생 신청 방법 포털 접수 문의처 학생지원팀")
+    assert r.target == "학부생"
+    assert r.application_method == "포털 접수"
+
+
+@pytest.mark.parametrize(
+    ("body", "day", "hour"),
+    [
+        ("신청기간: 12월 2일 ~ 12월 8일 (12월 10일까지 연장)", 10, 0),
+        ("신청 마감: 2026.12.08 17:00 (연장: 2026.12.10 18:00)", 10, 18),
+        ("접수기한: 12.08 17:00까지 (연장: 12.10)", 10, 0),
+        ("신청기간: 12.20~12.30 (1월 5일까지 연장)", 5, 0),
+    ],
+)
+def test_explicit_extension_replaces_old_deadline(body, day, hour):
+    r = analyze(body)
+    expected = date(2027, 1, 5) if day == 5 else date(2026, 12, day)
+    assert r.application_end_at.date() == expected
+    assert r.application_end_at.hour == hour
+    assert r.application_end_has_time == bool(hour)
+    if "기간" in body:
+        assert r.application_start_at.day in (2, 20)
+
+
+@pytest.mark.parametrize(
+    "suffix", ["(연장 예정)", "(연장: 12.06)", "(연장: 12.32)", "(연장: 12.10, 12.12)"]
+)
+def test_unclear_extension_does_not_restore_old_date(suffix):
+    r = analyze("신청기간: 12.02~12.08 " + suffix, "신청기한: 12.08")
+    assert r.application_end_at is None
+
+
+def test_exclusion_does_not_hide_next_method():
+    r = analyze("신청 대상: 재학생\n※ 휴학생 제외\n신청 방법: 포털 접수")
+    assert r.target == "재학생"
+    assert r.application_method == "포털 접수"
+
+
+def test_multiple_unlabelled_periods_still_conflict():
+    r = analyze("신청기간: 12.10~12.15 / 12.20~12.25")
+    assert r.application_start_at is r.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "시상 내역: 대상 최우수상 1팀",
+        "대상 기간 방법",
+        "대상 학생 학번 명단: 별첨 참조",
+    ],
+)
+def test_awards_and_table_headers_are_not_applicants(body):
+    assert analyze(body).target is None
+
+
+def test_explicit_target_after_introductory_sentence():
+    r = analyze("학부생 대상 만족도 조사 나. 조사대상: 학부생과 대학원생")
+    assert r.target == "학부생과 대학원생"
+
+
+def test_keep_document_upload_as_part_of_method():
+    r = analyze("제출 방법: 포털에서 신청 및 제출 서류 업로드 문의처 학생지원팀")
+    assert r.application_method == "포털에서 신청 및 제출 서류 업로드"
+
+
+def test_new_section_after_eligibility():
+    assert analyze("지원 자격 3학년 이상 학점인정 6학점").target == "3학년 이상"
+    assert analyze("참가 대상 학부생 진행 방식 온라인").target == "학부생"
+
+
+def test_unrelated_deadline_after_separator_is_not_a_second_round():
+    r = analyze("신청기간: 12.01~12.10, 교육기간: 12.15~12.20")
+    assert r.application_end_at.day == 10
