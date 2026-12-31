@@ -60,6 +60,10 @@ RERANKER_MODE=fixed RERANKER_CANDIDATES=20 uv run --locked --group local uvicorn
 
 `POST /v1/reason`은 질문과 한국 기준 날짜를 받아 공지별 근거와 계산 결과를 반환한다. 기간과 수치 계산, 대상별 보완 검색, 여러 공지 비교 및 목록 선별을 지원한다. [요청 예시와 판단 보류 기준](docs/reasoning.md)을 참고한다. 자연어 답변은 별도 단계다.
 
+### 계산 근거 확장
+
+`EVIDENCE_RECOVERY=adaptive`로 실행하면 공지의 날짜·시각이나 계산 근거가 부족할 때 인접 청크, 원문, 첨부파일을 확인한다. 기본값은 `off`다. [검색 범위와 출처 추적, 1,200문항 평가](docs/evidence-recovery.md)를 참고한다.
+
 ## 자동 임베딩 Worker
 
 [Worker 실행 문서](docs/worker.md)를 참고한다. DATABASE_URL을 설정하고 아래 명령으로 먼저 대상 수를 확인한다.
