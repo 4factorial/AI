@@ -91,9 +91,13 @@ METHOD_HINT = re.compile(
 )
 
 
-AWARD = re.compile(
-    r"상금|상장|시상|우수상|장려상|수상작|부상으로|(?:문화)?상품권"
-    r"|^[([]*\d[\d,]*(?:팀|명|인|작품|편|점|건|개팀|개작품|만?원)(?![가-힣])"
+# Only reject prize rows, not requirements that mention a prize or winner.
+PRIZE_ROW = re.compile(
+    r"^(?:"
+    r"[(\[]?\d[\d,]*(?:팀|명|인|작품|편|점|건|개팀|개작품|만?원)"
+    r"(?=$|[()\],/·:+]|상금|상장|상품권|시상|부상|총장상|최우수상|우수상|장려상)"
+    r"|(?:상금|상장|총장상|최우수상|우수상|장려상|상품권)(?=$|[:(,/·+]|\d|및상장)"
+    r")"
 )
 
 
@@ -132,9 +136,7 @@ def fields(text: str) -> dict[str, str]:
                 value = value[: heading.start()]
                 break
         value = " ".join(value.strip(TRIM).removesuffix(" /").split())
-        if key == "target" and re.search(
-            r"학번명단|최우수상|^기간방법", compact(value)
-        ):
+        if key == "target" and re.search(r"학번명단|^기간방법", compact(value)):
             continue
         if key == "method" and not METHOD_HINT.search(value):
             continue
@@ -147,7 +149,7 @@ def fields(text: str) -> dict[str, str]:
         # 대상 can mean a grand prize. Prefer an explicit applicant label
         # anywhere in this source over the first generic heading.
         if key == "target" and compact(m[0]) == "대상":
-            if generic_target is None and not AWARD.search(compact(value)):
+            if generic_target is None and not PRIZE_ROW.match(compact(value)):
                 generic_target = CONTACT.sub("[비공개]", value)
             continue
         output[key] = CONTACT.sub("[비공개]", value)

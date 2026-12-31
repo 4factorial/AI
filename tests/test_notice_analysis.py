@@ -383,3 +383,18 @@ def test_award_is_not_a_listed_applicant(award):
 
 def test_specific_target_precedes_generic_heading():
     assert analyze("○ 대상 외부인\n신청대상: 본교 학생").target == "본교 학생"
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        "교내 공모전 우수상 수상자",
+        "최우수상 수상자",
+        "장려상 이상 수상한 재학생",
+        "1인 가구에 속하는 재학생",
+        "시상식에 참석 가능한 학생",
+    ],
+)
+def test_prize_mentioned_as_a_requirement(requirement):
+    assert analyze("대상: " + requirement).target == requirement
+    assert analyze("지원대상: " + requirement).target == requirement
