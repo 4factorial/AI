@@ -4,7 +4,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-from app.reasoning.facts import compact
+from app.reasoning.engine import QUOTED
+from app.reasoning.facts import STAMP, compact
 from app.reasoning.recovery import canonical
 from app.retrieval.store import Evidence
 
@@ -14,7 +15,7 @@ ORGANIZATION = re.compile(
     r"(?<![가-힣a-z0-9])([가-힣a-z0-9]{0,24}?"
     r"(?:박물관|과학관|미술관|도서관|문화원|연구원|연구소|재단|지원단|사업단|"
     r"센터|본부|행정실|교무처|학생처|교류처|지원실|지원팀|교육원|교육관|회관|진흥원|관리처|사무국))"
-    r"(?=에서|주관|에서의|의|이|가|은|는|쪽|\W|$)"
+    r"(?=에서|주관|의|이|가|은|는|쪽|\W|$)"
 )
 YEAR = re.compile(r"(?<!\d)(20\d{2}|\d{2}(?=\s*(?:학년도|년|[12]\s*학기)))(?!\d)")
 TERM = re.compile(r"(?<!\d)([12])\s*학기|하계|동계|여름|겨울")
@@ -22,37 +23,44 @@ ROUND = re.compile(r"(?<!\d)(?:제\s*)?(\d{1,3})\s*차(?!량|원|시|세대)")
 KIND = re.compile(r"(추가|정기|수시|재)\s*모집")
 # Split only at clause boundaries. A conjunction inside a program name is
 # not sufficient to turn a single question into two requests.
-JOIN = re.compile(r"(?<!\S)(?:그리고|또한?|및)(?=\s)")
-ASK = re.compile(
-    r"마감|기한|며칠|언제|얼마|몇\s*(?:명|시|원|분)|남았|총액|합계|기간|신청|접수"
+BOUNDARY = re.compile(
+    r"[?？]\s*(?:또한?|그리고)?\s*|(?<!\d)[,，]|(?<!\S)(?:그리고|또한?|및)(?=\s)"
 )
-PUNCT = re.compile(r"[?？]\s*(?:또한?|그리고)?\s*|(?<!\d)[,，]")
-
-
+ASK = re.compile(
+    r"마감|기한|며칠|언제|얼마|몇\s*(?:명|시|원|분)|남았|총액|합계|기간|시한"
+)
 FOLLOW_UP = re.compile(
     r"^(?:몇\s*(?:분|시간|일|원|명)|며칠|(?:개강|종강|신청|접수|마감)\s*(?:후|전|다음|이후|이전))"
 )
 
 
 def clauses(question: str, *, one_target: bool) -> list[str]:
+    # Preserve offsets for the original titles used to match each subject.
+    masked = QUOTED.sub(lambda m: "X" * len(m[0]), question)
     parts = []
-    for piece in PUNCT.split(question):
-        start = 0
-        for m in JOIN.finditer(piece):
-            left = piece[start : m.start()].strip()
-            if ASK.search(left) and piece[m.end() :].strip():
-                parts.append(left)
-                start = m.end()
-        if tail := piece[start:].strip():
-            parts.append(tail)
-    # A second sentence can clarify the unit or timing of the same request.
-    if (
-        one_target
-        and len(parts) == 2
-        and FOLLOW_UP.match(parts[1])
-        and not JOIN.search(question)
-    ):
-        return [question]
+    start = 0
+    for boundary in BOUNDARY.finditer(masked):
+        left = masked[start : boundary.start()].strip()
+        right = masked[boundary.end() :].strip()
+        if not left or not right:
+            continue
+        mark = boundary[0].strip()
+        if mark in (",", "，"):
+            # A title or introductory phrase can precede a comma. An
+            # enumeration after a question, however, can add more subjects.
+            enumerating = bool(parts) and not one_target
+            if not enumerating and (
+                not ASK.search(left) or not ASK.search(right) or FOLLOW_UP.match(right)
+            ):
+                continue
+        elif mark in ("?", "？"):
+            if one_target and FOLLOW_UP.match(right):
+                continue
+        elif not ASK.search(left):
+            continue
+        parts.append(question[start : boundary.start()].strip())
+        start = boundary.end()
+    parts.append(question[start:].strip())
     return parts
 
 
@@ -97,7 +105,7 @@ class Scope:
 
 def scoped(question: str, hits: list[Evidence]) -> list[Evidence]:
     q = normalized(question)
-    requested = Scope.parse(q)
+    requested = Scope.parse(STAMP.sub(" ", question))
     label = AGENCY.match(q)
     names = {compact(label[1])} if label else set(ORGANIZATION.findall(q))
     # A bracketed title also supplies organization names outside our suffixes.

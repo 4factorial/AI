@@ -36,7 +36,6 @@ STOP = {
 }
 LABELS = re.compile(r"참여자|참가자|모집|안내|공지사항|신청|접수|프로그램")
 DIMENSIONS = (
-    re.compile(r"(?<!\d)20\d\d(?!\d)"),
     re.compile(r"(?<!\d)[12]학기|하계|동계"),
     re.compile("학부생|대학원생"),
     re.compile("기초|심화"),
@@ -58,7 +57,7 @@ def topic(text: str) -> str:
     text = ROUND.sub("", KIND.sub("", text))
     text = YEAR.sub("", text)
     value = re.sub(r"학년도|(?<![가-힣])년", "", subject(text))
-    for pattern in DIMENSIONS[1:]:
+    for pattern in DIMENSIONS:
         value = pattern.sub("", value)
     return value
 
