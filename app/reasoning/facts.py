@@ -173,7 +173,7 @@ def _endpoint(
 def _period_days(q: str, hit: Evidence, today: date) -> int | None:
     # Each side may refer to a different schedule. Only an omitted subject
     # inherits the left side's schedule ("수업 시작부터 종료까지").
-    text = q.replace("양끝제외", "")
+    text = re.sub(r"양끝(?:을|은|도)?(?:제외|포함)?", "", q)
     bounds = re.search(r"(.+?)(?:부터|[~∼])(.+?)까지", text)
     if bounds:
         left, right = bounds.groups()
@@ -191,7 +191,7 @@ def _period_days(q: str, hit: Evidence, today: date) -> int | None:
         raise Uncertain
     if start.timed and end.timed and end.at < start.at:
         raise Uncertain
-    if "양끝제외" in q:
+    if re.search(r"양끝(?:을|은|도)?제외", q):
         excluded = 2
     return max(0, (end.at.date() - start.at.date()).days + 1 - excluded)
 
