@@ -76,6 +76,8 @@ def load(folder: Path) -> tuple[dict[str, Item], list[Response]]:
             )
         if i.kind in ("value", "number", "remaining") and i.value is None:
             raise ValueError("Missing reference value")
+        if type(i.value) is int and not (i.unit and i.unit.strip()):
+            raise ValueError("Integer reference requires a unit")
         if i.kind in ("eligible", "elig", "condition", "threshold") and i.flag is None:
             raise ValueError("Missing expected polarity")
         if set(i.required_ids).intersection(i.support) or (

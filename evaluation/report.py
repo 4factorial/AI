@@ -120,7 +120,8 @@ def cache(folder: Path):
 def report(
     folder: Path, items: dict[str, Item], responses: list[Response], review: Path | None
 ):
-    model, votes, sim = cache(folder)
+    needs_models = any(r.valid and r.answer.strip() for r in responses)
+    model, votes, sim = cache(folder) if needs_models else (None, {}, {})
     labels = (
         reference(folder, review, items, {(r.case, r.arm): r for r in responses})
         if review
@@ -225,7 +226,9 @@ def report(
                     dump(r.ids),
                 ]
             )
-    if numeric:
+    if not numeric:
+        (folder / "numeric-check.csv").unlink(missing_ok=True)
+    else:
         write(
             folder / "numeric-check.csv",
             [
@@ -239,7 +242,10 @@ def report(
                 for m in METHODS
             ],
         )
-    if labels:
+    if not labels:
+        for filename in ("agreement.csv", "review-results.csv"):
+            (folder / filename).unlink(missing_ok=True)
+    else:
         audit = [
             {
                 "evaluator": m,

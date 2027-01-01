@@ -17,8 +17,9 @@ KRW = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(만|천)\s*원")
 NUMBER = re.compile(
     r"(?<![\d.])(-?\d+(?:\.\d+)?)\s*(시간|학점|분|일|원|명|점|개월|주|회|개|문제|권|층|호)"
 )
-PAST = re.compile("지났|경과|지남|지나|늦었|초과했|초과하|초과된|초과입|전입니")
-LEFT = re.compile("남았|남아|남음|남은|남습니다")
+PAST = re.compile(
+    "지났|경과|지남|지나|늦었|늦게|초과했|초과하|초과된|초과입|전입니|지각(?!이?아)"
+)
 REFUSAL = re.compile(
     "확인.{0,7}(?:불가|어렵|없|필요)|알수없|불분명|명확하지|추가정보|알려주|말씀해|어느.{0,20}인가요"
 )
@@ -129,10 +130,128 @@ def polarity(s: str) -> bool | None:
     return None
 
 
-def quantity(text: str, value: int, unit: str) -> bool:
-    # A calendar day is not a duration and 13일 must not satisfy 3일.
-    text = re.sub(r"\d{1,2}월\d{1,2}일", " ", text)
-    return bool(re.search(r"(?<![\d.\-])" + str(abs(value)) + re.escape(unit), text))
+DENIED = re.compile(
+    r"^(?:이|가|은|는|도|이란|이라는|인것)?(?:아니|아닌|아닙|아님|말고|대신|안되|맞지않)"
+)
+RESULT = re.compile(
+    r"(?:차이|합계|정답|결과|즉|최종(?:인원|금액)?|총액)(?:은|는|가|이|:)?(?:약)?$"
+)
+
+
+def quantity(answer: str, value: int, unit: str) -> bool:
+    """Prefer explicit totals/differences over operands in the explanation."""
+    if not unit.strip():
+        return False
+    unit = unit.strip()
+    claims = set()
+    conclusions = set()
+    for line in answer.splitlines():
+        # Keep sentence punctuation distinct from a fractional value.
+        line = re.sub(r"(?<!\d)\.\s+(?=\d)", ": ", line)
+        text = re.sub(r"\d{1,2}월\d{1,2}일", " ", normal(line))
+        for m in re.finditer(r"(?<![\d.])(-?\d+(?:\.\d+)?)" + re.escape(unit), text):
+            before, after = text[: m.start()], text[m.end() :]
+            if DENIED.match(after) or re.match(r"^(?:이|가)?되지않", after):
+                continue
+            direction = re.sub(r"^(?:이|가|은|는|을|를)", "", after)
+            if direction.startswith(
+                ("남은게아니", "남은것이아니", "남지않", "지나지않")
+            ) or (direction.startswith("차이") and DENIED.match(direction[2:])):
+                continue
+            amount = Decimal(m[1])
+            # A signed negative literal is not a positive count.
+            if amount < 0:
+                return False
+            if unit in {"일", "시간", "분"} and (
+                PAST.match(direction)
+                or (PAST.search(before) and not direction.startswith("남"))
+            ):
+                amount = -amount
+            claims.add(amount)
+            if (
+                RESULT.search(before)
+                or after.startswith("차이")
+                or direction.startswith(("남았", "남음", "남아", "남은"))
+            ):
+                conclusions.add(amount)
+    return (conclusions or claims) == {value}
+
+
+BOUNDARY = re.compile(
+    r"(\d+(?:\.\d+)?(?:점|시간|학점|명|일|원|회|개|%))(이상|이하|초과|미만)"
+)
+
+
+def threshold(terms: list[str], text: str) -> bool:
+    if not terms:
+        return False
+    bounds = set()
+    for m in BOUNDARY.finditer(text):
+        if not DENIED.match(text[m.end() :]):
+            bounds.add(m.groups())
+    for term in terms:
+        expected = normal(term)
+        match = BOUNDARY.fullmatch(expected)
+        if not match:
+            if not contains(text, expected):
+                return False
+        elif {op for amount, op in bounds if amount == match[1]} != {match[2]}:
+            return False
+    return True
+
+
+def choice(item: Item, answer: str) -> bool:
+    """Compare selected names, excluding operands and separate evidence rows."""
+    required = {normal(t) for t in item.terms}
+    if not required or "" in required:
+        return False
+    other = {normal(t) for t in (*item.support.values(), *item.exclude)}
+    for title in re.findall(r"「([^」]+)」", item.question):
+        if not any(t in normal(title) for t in required):
+            other.add(normal(title))
+    names = sorted(required | (other - {""}), key=len, reverse=True)
+    candidate = re.compile("|".join(map(re.escape, names)))
+    selected = set()
+    question = compact(item.question)
+    for line in answer.splitlines():
+        if re.match(r"^\s*[-*•]\s+.+[·|]", line):
+            continue
+        # Parenthesized dates/quantities can intervene between a name and 보다.
+        text = normal(re.sub(r"\(\s*\d[^()]*\)\s*(?=보다)", "", line))
+        if text.endswith(("비교", "비교결과", "비교:", "비교결과:")):
+            continue
+        # A comparison can name the reference before or after its subject.
+        # "A보다 B" and "B가 A보다" both select B.
+        subjects = set()
+        operands = set()
+        for m in candidate.finditer(text):
+            tail = text[m.end() :]
+            if DENIED.match(tail):
+                continue
+            if re.match(
+                r"^(?:의?[\d년월일시분원명점학시간:.]+)?(?:보다|에비해|대비)", tail
+            ):
+                operands.add(m[0])
+                continue
+            if re.match(r"^(?:은|는)(?:그)?(?:다음날|그이후|이후|차순위)", tail):
+                continue
+            if re.match(r"^(?:이|가|은|는)?(?:먼저|가장먼저|더빠른곳이)아니", tail):
+                continue
+            subjects.add(m[0])
+        if not subjects:
+            continue
+        # "A is later than B" selects B when the question asks for the earliest.
+        early, late = r"빠른|빠르|빠릅|먼저|이른", r"늦은|늦습|늦게|늦다|나중"
+        opposite = (re.search(early, question) and re.search(late, text)) or (
+            re.search(late, question) and re.search(early, text)
+        )
+        if opposite:
+            if not operands:
+                return False
+            selected.update(operands)
+        else:
+            selected.update(subjects)
+    return selected == required
 
 
 def facts(item: Item, answer: str) -> bool:
@@ -145,16 +264,7 @@ def facts(item: Item, answer: str) -> bool:
     if type(v) is bool:
         return polarity(compact(answer)) == v
     if type(v) is int:
-        if v < 0 and not PAST.search(text):
-            return False
-        if (
-            v > 0
-            and "남음" in item.reference
-            and PAST.search(text)
-            and not LEFT.search(text)
-        ):
-            return False
-        return quantity(text, v, item.unit or "")
+        return quantity(answer, v, item.unit or "")
     if isinstance(v, str):
         patterns = {
             "open": "신청기간입니다|접수중|신청중|신청가능|신청할수있|신청이가능",
@@ -167,13 +277,13 @@ def facts(item: Item, answer: str) -> bool:
             else contains(text, normal(v))
         )
     if item.kind == "winner" or item.support:
-        text = normal(answer.splitlines()[0])
+        return choice(item, answer)
     if any(contains(text, normal(t)) for t in item.exclude):
         return False
     if item.kind == "condition":
         return item.flag is not None
     if item.kind == "threshold":
-        return all(contains(text, normal(t.removesuffix(" 이상"))) for t in item.terms)
+        return threshold(item.terms, text)
     if (
         item.kind == "process"
         and "면접 필수" in item.reference
