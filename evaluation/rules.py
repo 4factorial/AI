@@ -134,7 +134,7 @@ DENIED = re.compile(
     r"^(?:이|가|은|는|도|이란|이라는|인것)?(?:아니|아닌|아닙|아님|말고|대신|안되|맞지않)"
 )
 RESULT = re.compile(
-    r"(?:차이|합계|합산|합하면|합치면|합은|정답|결과|최종(?:인원|금액)?|총액)"
+    r"(?:차이|합계|합산|합하면|합치면|합은|정답|결과|즉|다시말해|다시말하면|최종(?:인원|금액)?|총액)"
     r"(?:은|는|가|이|로)?(?::)?(?:총|약)?$"
 )
 
@@ -186,10 +186,8 @@ def quantity(answer: str, value: int, unit: str) -> bool:
             # them in the same set as the arithmetic result.
             if RESULT.search(before) or after.startswith("차이"):
                 conclusions.add(amount)
-            elif (
-                REMAINING_PREFIX.search(before)
-                or before.endswith("즉")
-                or direction.startswith(("남았", "남음", "남아", "남은"))
+            elif REMAINING_PREFIX.search(before) or direction.startswith(
+                ("남았", "남음", "남아", "남은")
             ):
                 remaining.add(amount)
             else:
