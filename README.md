@@ -4,6 +4,10 @@
 
 [AI API 명세](docs/api.md)에서 요청 예시와 BE 환경변수를 확인할 수 있다. 현재 Qwen3 임베딩은 선택적으로 실행할 수 있다. 공지 분류와 신청 정보는 [공지 사전 구조화](docs/notice-analysis.md)에서 처리한다. 답변 생성은 [Gemma 4 연동 및 실행 방법](docs/answer-generation.md)을 참고한다.
 
+## 답변 생성 모델 선택
+
+기본 설정은 `ANSWER_MODE=off`, `LLM_PROVIDER=ollama`다. 기존 로컬 구성은 그대로 동작한다. 모델 호출을 OpenRouter로 전환하려면 AI 서버에 `LLM_PROVIDER=openrouter`, `ANSWER_MODE=hybrid`, 별도 비밀 변수 `OPENROUTER_API_KEY`를 설정하고 재시작한다. BE는 기존 `AI_API_KEY`를 사용한다. 요청에 따라 학생 질문과 공지 발췌문이 외부로 전송되고 비용이 발생할 수 있다. [전환 방법, 전송 범위와 비용 기록](docs/answer-generation.md#외부-모델로-전환)을 먼저 확인한다.
+
 ## AI 서버 실행
 
 Python 3.12와 uv를 사용한다. 아래 명령은 현재 터미널에서만 쓸 키를 생성한다. BE와 연결할 때는 두 서비스에 동일한 키를 설정한다.

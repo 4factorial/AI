@@ -14,7 +14,7 @@ BE의 `RagClient`는 답변 API를 호출한다. 공지 분석과 검색은 AI �
 | POST /v1/answer | answer | [로컬 Gemma 또는 확정 계산값으로 답변한다.](answer-generation.md) 기본 설정은 비활성 상태다. |
 | POST /v1/analyze | analyze | 기본 규칙 분석기로 공지 정보 추출 |
 
-모든 POST 요청은 JSON 본문을 사용한다. `/v1` 경로는 `Authorization: Bearer <AI_API_KEY>` 헤더를 사용한다. 내부망 또는 HTTPS로 연결한다. 앱 로그에는 경로, 상태 코드, 처리 시간과 오류 종류만 남긴다. URL에 키나 질문을 넣지 않는다.
+모든 POST 요청은 JSON 본문을 사용한다. `/v1` 경로는 `Authorization: Bearer <AI_API_KEY>` 헤더를 사용한다. 내부망 또는 HTTPS로 연결한다. 앱 로그에는 경로, 상태 코드, 처리 시간과 오류 종류를 남긴다. 모델 응답을 받으면 제공자, 토큰 수, 비용과 산정 방식도 기록한다. URL에 키나 질문을 넣지 않는다.
 
 ## 임베딩
 
@@ -40,6 +40,8 @@ BE의 `AI_BASE_URL`에는 `/v1`까지 포함하고 두 서버에 같은 `AI_API_
 | `"all"`, 빈 문자열 등 그 외 값 | 답변 서비스를 호출하기 전에 422를 반환한다. |
 
 답변 서비스는 `RagService.answer(question, today, board=None)`을 구현한다. 선택값을 받으면 `ReasonRequest` 또는 `SearchRequest`에 그대로 넘긴다. 명시한 게시판이 질문 문구보다 우선하며 보완 검색과 출처 선택에도 같은 범위를 적용한다. 생략과 `null`은 기존 두 인자 호출을 유지한다.
+
+모델 선택은 AI 서버의 환경변수로만 제어한다. OpenRouter 키는 BE에 전달하지 않는다.
 
 인증된 요청에 답변 서비스가 연결되지 않았으면 503(`rag_not_configured`)을 반환한다. 답변 생성은 [실행 설정](answer-generation.md)에 따라 활성화한다. 근거가 부족하면 200과 빈 `notice_ids`를 반환한다.
 
