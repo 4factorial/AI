@@ -224,7 +224,7 @@ def resolve(points: set[Point]) -> Point | None:
 
 
 def application_window(
-    text: str, posted: date, *, course_registration: bool = False
+    text: str, posted: date, *, course_registration: bool = False, strict: bool = False
 ) -> Window | None:
     """None permits another source. EMPTY indicates conflicting/invalid evidence."""
     s = compact(text)
@@ -238,7 +238,9 @@ def application_window(
                 r"수강(?:[(]장바구니[)])?$", before
             ):
                 continue
-            start, end = parse_window(m[0], s[m.end() : m.end() + 100], posted)
+            start, end = parse_window(
+                m[0], s[m.end() : m.end() + 100], posted, strict=strict
+            )
             if start:
                 starts.add(start)
             if end:
@@ -253,7 +255,7 @@ def application_window(
                     continue
                 end, rest = point(s[m.start() : m.end() + 30], posted)
                 if marker := END_ONLY.match(rest):
-                    ends.add(updated_deadline(end, rest[marker.end() :]))
+                    ends.add(updated_deadline(end, rest[marker.end() :], strict=strict))
         if not starts and not ends:
             return None
         start, end = resolve(starts), resolve(ends)
