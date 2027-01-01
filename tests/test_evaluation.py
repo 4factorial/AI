@@ -576,6 +576,8 @@ def test_remaining_operands_do_not_override_arithmetic(text, expected):
     "answer,correct",
     [
         ("차이는 4일입니다. 즉 5일입니다.", False),
+        ("4일 차이입니다. 즉 5일입니다.", False),
+        ("남은 기간은 4일입니다. 즉 5일입니다.", False),
         ("차이는 4일입니다. 즉 4일입니다.", True),
         ("차이는 4일입니다.\n즉, 5일입니다.", False),
         ("합계는 4일입니다. 다시 말해 5일입니다.", False),
@@ -586,3 +588,19 @@ def test_restatements_must_agree_with_the_result(answer, correct):
     q = item(value=4, reference="4일")
     result = evaluate(q, response(answer=answer), 0.99, True)
     assert result[4].passed is result[-1].passed is correct
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "동관은 1주일, 즉 7일이고 서관은 10일이므로 차이는 3일입니다.",
+        "차이는 3일입니다. 동관은 1주일, 즉 7일이고 서관은 10일입니다.",
+        "동관은 7일, 다시 말해 7일입니다. 서관은 10일입니다. 차이는 3일입니다.",
+        "차이는 3일입니다. 즉 3일입니다.\n동관은 7일이고 서관은 10일입니다.",
+    ],
+)
+def test_explaining_an_operand_does_not_change_the_difference(text):
+    for v in (3, 7, 10):
+        q = item(value=v, reference=f"{v}일", question="두 기간의 차이는 며칠입니까?")
+        result = evaluate(q, response(answer=text), 0.99, True)
+        assert result[4].passed is result[-1].passed is (v == 3)
