@@ -40,9 +40,16 @@ def course(hit: Evidence, today: date) -> tuple[Point, Point]:
     # Course dates and application dates are independent fields.
     rows = set()
     text = date_text(hit.body)
+    # Course notices can append a teaching-day count after the weekday.
+    # Require a numbered field next, so a bare "/ 15일" stays ambiguous.
+    text = re.sub(
+        r"(?<=[월화수목금토일]\))/\d{1,3}일(?=\d{1,2}[.)][가-힣]+:)", "", text
+    )
     for m in re.finditer(r"(?:수업|강의|수학|교육)기간[:：]?(?=20\d{2}[./년-])", text):
         try:
-            start, end = parse_window("기간", text[m.end() : m.end() + 100], today)
+            start, end = parse_window(
+                "기간", text[m.end() : m.end() + 100], today, strict=True
+            )
         except ValueError as exc:
             raise Uncertain from exc
         if not start or not end:
