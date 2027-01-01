@@ -108,11 +108,22 @@ ADMIN_PREFIX = re.compile(
 # "심사 후 확정 예정") is not enough to end a deadline field.
 FIELD_PREFIX = r"^(?:까지)?[.,/·;:※]*[-–—•▪●○▶■]?[(\[]?"
 FIELD = re.compile(FIELD_PREFIX + r"(?P<label>[가-힣A-Za-z·]{1,24})[:：]")
+# Administrative submissions have a separate deadline from student applications.
+ADMIN_SCHEDULE = re.compile(
+    FIELD_PREFIX + r"(?:(?:소속|각)?대학(?:별)?|학교|기관|학과)?"
+    r"(?:추천|공문)(?:자|대상자|명단|공문|서류|대학|서|제출|발송|회신)*"
+    r"(?:마감|기한|기간|일시|일자)(?:일시|일)?(?=[:：]|\d)"
+)
 NEXT_SECTION = re.compile(
     FIELD_PREFIX + r"(?:"
     r"(?:행사|교육|강의|수업|발표|면접|심사|시험|납부|발대식|선발|결과|합격자|합격)"
-    r"(?:일시|일정|일자|일|기간|발표)?(?=\d)"
+    r"(?:일시|일정|일자|일|기간|발표)?(?=[:：]|\d)"
+    r"|(?:개강|종강|(?:수업|교육|강의|수학)(?:시작|종료)|(?:등록금)?납부기한)"
+    r"(?:일시|일자|일|시간|시각)?(?=[:：]|\d)"
     r"|신청방법|접수방법|제출처|신청양식|제출양식|문의|장소|유의사항|담당교수|강의실)"
+)
+ENDPOINT_FIELD = re.compile(
+    FIELD_PREFIX + r"(?:시작|개시|종료|끝)(?:일시|일자|일|날짜|시각|시간)?(?=[:：]|\d)"
 )
 EXTENSION = re.compile(
     r"^(?:까지)?[,./※]*(?:[(\[])?(?:기한|기간|마감일)?(?:연장(?:후|기한|마감)?[:：]?|"
@@ -121,14 +132,22 @@ EXTENSION = re.compile(
 
 
 def _next_section(tail: str) -> bool:
+    if ADMIN_SCHEDULE.match(tail):
+        return True
+    if ENDPOINT_FIELD.match(tail):
+        return False
+    if NEXT_SECTION.match(tail):
+        return True
     field = FIELD.match(tail)
-    if field:
-        # A labelled alternative or revision still belongs to this deadline.
-        return not re.search(
-            r"또는|혹은|아니면|대안|연장|변경|정정|미정|취소|검토|확정|예정|마감|기한",
-            field["label"],
-        )
-    return bool(NEXT_SECTION.match(tail))
+    if not field or re.search(
+        r"또는|혹은|아니면|대안|연장|변경|정정|미정|취소|검토|확정|예정|마감|기한|시작|개강|개시|종료|종강|끝",
+        field["label"],
+    ):
+        return False
+    # Unknown metadata fields may follow a bullet, but a date or time in an
+    # unrecognized field is not sufficient evidence of a separate schedule.
+    value = tail[field.end() :]
+    return not (DAY.match(value) or SHORT_DAY.match(value) or CLOCK.match(value))
 
 
 def _skip_date_notes(tail: str) -> str:
@@ -145,6 +164,8 @@ def _check_closing_tail(tail: str) -> None:
     """Do not select a date if its own field still offers alternatives."""
     if _next_section(tail):
         return
+    if ENDPOINT_FIELD.match(tail):
+        raise ValueError("additional schedule endpoint")
     # Check the entire qualifying note, stopping before another field.
     note = re.match(r"^(?:까지)?[.,/·;:※]*[(\[]([^()\[\]]*)", tail)
     if note and re.search(
