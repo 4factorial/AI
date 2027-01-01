@@ -479,3 +479,31 @@ async def test_concurrent_requests_share_the_same_limit():
         model = OpenRouter(c, config(openrouter_concurrency=2))
         await asyncio.gather(*(model.generate(ASK) for _ in range(6)))
     assert peak == 2
+
+
+@pytest.mark.anyio
+async def test_mask_before_prompt_limits_and_before_post():
+    # Both identifiers straddle the field cutoffs. Matching after truncation
+    # alone would leak a prefix.
+    result = evidence()
+    result.evidence[0].title = "가" * 132 + " 2029-000012"
+    result.evidence[0].body = "나" * 842 + " +82 10-0000-0000"
+    question = "「별빛」 담당자 +82 10-0000-0000, 학번 2029-000012"
+
+    def respond(request):
+        prompt = json.loads(request.content)["messages"][1]["content"]
+        assert "2029-" not in prompt and "+82" not in prompt
+        assert prompt.count("[비공개]") == 4
+        return httpx.Response(
+            200, json=reply(content='{"answer":"학번 2029-000012","refs":[1]}')
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        response = await generate(
+            REQ.model_copy(update={"question": question}),
+            result,
+            "hybrid",
+            OpenRouter(client, config()),
+        )
+    assert response.result.answer == "학번 [비공개]"
+    assert response.result.notice_ids == [82]
