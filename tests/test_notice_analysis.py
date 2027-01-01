@@ -488,3 +488,33 @@ def test_course_or_payment_date_does_not_change_extended_deadline(label):
         f"신청기간: 12월 2일 ~ 12월 8일 (연장: 12월 10일)\n{label}: 12월 12일"
     )
     assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "clock"),
+    [
+        ("- 종료일: 2026-12-08", "00:00"),
+        ("- 종료일: 2026-12-08 15:30", "15:30"),
+        ("- 신청 종료일: 2026-12-08 15:30", "15:30"),
+        ("- 시작일: 12월 2일\n- 종료일: 12월 8일", "00:00"),
+    ],
+)
+def test_repeated_application_dates_can_add_a_clock(suffix, clock):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08\n{suffix}")
+    assert result.application_start_at.date() == date(2026, 12, 2)
+    assert result.application_end_at.isoformat() == f"2026-12-08T{clock}:00+09:00"
+    assert result.application_end_has_time == (clock != "00:00")
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "시작일: 2026-12-01",
+        "종료일: 12월 9일",
+        "종료일: 12월 8일 15:00",
+        "종료일: 12월 8일 또는 12월 9일",
+    ],
+)
+def test_conflicting_application_date_or_clock_withheld(suffix):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 16:00\n- {suffix}")
+    assert result.application_end_at is None

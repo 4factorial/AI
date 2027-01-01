@@ -901,3 +901,35 @@ async def test_repeated_course_end_must_agree_even_after_metadata(extra, expecte
         "수업 종료는 언제야?", f"수업 기간: 2028-02-28 ~ 2028-03-01\n- {extra}"
     )
     assert result.value == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "수업 기간: 2028-02-28 ~ 2028-03-01\n- 종강: 2028-03-01 15:30",
+            "2028-03-01T15:30:00+09:00",
+        ),
+        (
+            "수업 기간: 2028-02-28 ~ 2028-03-01 15:30\n- 종강일: 2028-03-01",
+            "2028-03-01T15:30:00+09:00",
+        ),
+        ("수업 기간: 2028-02-28 ~ 2028-03-01 15:30\n- 종강일: 2028-03-01 16:00", None),
+        (
+            "수업 기간: 2028-02-28 ~ 2028-03-01\n- 종강: 2028-03-01 15:30\n- 종료일: 2028-03-01 16:30",
+            None,
+        ),
+        (
+            "신청기간: 2028-02-01~2028-02-05\n- 종료일: 2028-02-05\n수업 기간: 2028-02-28 ~ 2028-03-01",
+            "2028-03-01",
+        ),
+        (
+            "수업 기간: 2028-02-28 ~ 2028-03-01\n등록 안내 가. 기간: 2028-02-01~2028-02-03",
+            "2028-03-01",
+        ),
+    ],
+)
+async def test_course_dates_merge_only_consistent_fields(body, expected):
+    result = await solve("수업 종료는 언제야?", body)
+    assert result.value == expected
