@@ -54,3 +54,5 @@ uv run --locked pytest -q tests/test_daily_schedule.py tests/test_open_list.py
 ```sh
 uv run --locked pytest -q tests/test_application_hours.py tests/test_daily_schedule.py tests/test_open_list.py
 ```
+
+추가로 조사와 부정 표현이 붙은 휴무 요일, 괄호로 감싼 시간표, 여러 휴게 구간을 검증했다. 모집 시작일이 명시되지 않은 공지는 별도 접수 시간을 확인하되 날짜를 임의로 채우지 않는다. 예외 시간에 추가 구간이 있는데 해석하지 못한 경우 신청 가능으로 처리하지 않는다.

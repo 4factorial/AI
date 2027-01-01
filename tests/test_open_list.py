@@ -538,3 +538,59 @@ def test_end_only_revision_inherits_weekdays_and_breaks():
     assert decide(old, extension, at=time(12, 30)) is None
     assert decide(old, extension, at=time(14)).ids == (1, 2)
     assert decide(old, extension, q="2028-03-04 10:00 기준 접수 중인 공모전") is None
+
+
+@pytest.mark.parametrize(
+    "formatted",
+    [
+        "평일만 (09:00~16:00)",
+        "평일에만 [09:00~16:00]",
+        "(평일) 09:00~16:00",
+        "평일 한정（09:00~16:00）",
+    ],
+)
+def test_parenthesized_weekday_clocks_limit_evenings(formatted):
+    row = listing(
+        "접수기간: 2028-03-01~2028-03-05", attachment="접수시간: " + formatted
+    )
+    assert decide(row, at=time(12))
+    assert decide(row, at=time(20)) is None
+    assert decide(row, q="2028-03-04 11:00 기준 접수 중인 공모전") is None
+
+
+def test_attachment_with_two_breaks_and_weekend_closure():
+    row = listing(
+        "접수기간: 2028-03-01~2028-03-05",
+        attachment="접수시간: 매일 09:00~16:00\n휴게시간 10:00~10:30, 15:00~15:30 제외\n토요일은 휴무",
+    )
+    assert decide(row, at=time(15, 15)) is None
+    assert decide(row, at=time(15, 30))
+    assert decide(row, q="2028-03-04 11:00 기준 접수 중인 공모전") is None
+
+
+def test_unreadable_labelled_hours_do_not_mean_all_day():
+    with pytest.raises(Uncertain):
+        decide(
+            listing(
+                "접수기간: 2028-03-01~2028-03-05", attachment="접수시간: 별도 안내"
+            ),
+            at=time(20),
+        )
+
+
+def test_end_only_invitation_obeys_hours_without_inventing_start_date():
+    row = listing(
+        "신청기간: ~ 2028-03-05\n신청방법: 온라인 접수",
+        attachment="접수시간: 09:00~16:00",
+    )
+    item = decide(row, at=time(13))
+    assert item.until_only and item.end.at.time() == time(16)
+    assert decide(row, at=time(20)) is None
+
+
+def test_standalone_closure_in_attachment():
+    row = listing(
+        "신청기간: 2028-03-01~2028-03-05 매일 09:00~16:00", attachment="토요일은 휴무"
+    )
+    assert decide(row, at=time(10))
+    assert decide(row, q="2028-03-04 11:00 기준 접수 중인 공모전") is None

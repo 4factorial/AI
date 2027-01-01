@@ -134,3 +134,43 @@ def test_separate_attachment_can_supply_only_the_break():
     rules = availability(PERIOD, "첨부 안내\n(점심시간 12:00~13:00 제외)")
     assert not rules.allows(THU, time(12, 30))
     assert rules.allows(THU, time(13))
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "토요일은 휴무",
+        "토요일에는 접수 불가",
+        "토요일을 제외",
+        "토요일: 미운영",
+        "토요일은 운영하지 않음",
+        "토요일은 쉽니다",
+    ],
+)
+def test_closure_particles_do_not_reverse_allowed_days(rule):
+    schedule = availability(PERIOD + "\n" + rule)
+    assert schedule.allows(THU, time(11)) is True
+    assert schedule.allows(SAT, time(11)) is False
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "휴게시간 10:00~10:30, 15:00~15:30 제외",
+        "휴게시간: 10:00~10:30 / 15:00~15:30",
+        "10:00~10:30 및 15:00~15:30 휴게시간",
+        "휴게시간 10:00~10:30, 점심시간 15:00~15:30",
+    ],
+)
+def test_each_break_range_is_retained(note):
+    rules = availability(PERIOD + "\n" + note)
+    assert rules.allows(THU, time(10, 15)) is False
+    assert rules.allows(THU, time(10, 30)) is True
+    assert rules.allows(THU, time(15, 15)) is False
+    assert rules.allows(THU, time(15, 30)) is True
+
+
+@pytest.mark.parametrize("suffix", ["15:00~", "25:00~26:00", "09:50~10:20"])
+def test_uncertain_later_break_does_not_silently_disappear(suffix):
+    rules = availability(PERIOD + "\n휴게시간 10:00~10:30, " + suffix)
+    assert rules.allows(THU, time(15, 15)) is None
