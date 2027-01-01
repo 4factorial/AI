@@ -746,3 +746,32 @@ async def test_today_to_deadline_is_a_countdown_not_a_course_duration():
     req = ReasonRequest(question="오늘부터 마감까지 총 며칠이야?", today=TODAY)
     out = await generate(req, result(value=6), "hybrid", fake_model())
     assert out.result.answer == "6일 남았습니다."
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("separator", ["~", "∼", "～", "부터"])
+async def test_course_range_is_not_remaining_time(separator):
+    hit = notice().model_copy(update={"body": "수업 기간: 2028-05-01 ~ 2028-05-06"})
+    service = AnswerService(
+        Mock(search=AsyncMock(return_value=Mock(hits=[hit]))),
+        config(answer_mode="hybrid"),
+        fake_model(),
+    )
+    r = await service.answer(
+        f"「별빛 연수」 수업 시작{separator}종료까지 총 며칠이야?", TODAY
+    )
+    assert r.answer == "6일입니다." and r.notice_ids == [71]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("separator", ["~", "∼", "부터"])
+async def test_today_range_is_still_a_countdown(separator):
+    svc = AnswerService(
+        Mock(search=AsyncMock(return_value=Mock(hits=[notice()]))),
+        config(answer_mode="hybrid"),
+        fake_model(),
+    )
+    r = await svc.answer(
+        f"「별빛 연수」 오늘{separator}신청 마감까지 총 며칠이야?", TODAY
+    )
+    assert r.answer == "2일 남았습니다."
