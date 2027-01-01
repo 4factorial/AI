@@ -15,7 +15,8 @@ from app.analysis.dates import (
     application_window,
 )
 from app.analysis.dates import resolve as resolve_points
-from app.analysis.notice import CONTACT, fields
+from app.analysis.notice import fields
+from app.privacy import mask_text
 from app.reasoning.engine import ReasonRequest
 from app.reasoning.facts import Uncertain, compact
 from app.reasoning.list_query import ListQuery, parse_list
@@ -267,7 +268,7 @@ def render(items: list[Match], unknown: int, query: ListQuery) -> RagResult:
     lines = [f"{stamp} 한국 시각 기준, 접수 기간을 확인한 공지입니다."]
     ids = []
     for item in sorted(items, key=lambda m: (m.end.at, m.title, m.ids)):
-        title = CONTACT.sub("[비공개]", " ".join(item.title.split()))
+        title = mask_text(" ".join(item.title.split()))
         deadline = item.end.at.strftime(
             "%Y-%m-%d %H:%M" if item.end.timed else "%Y-%m-%d (시각 미기재)"
         )

@@ -2,7 +2,7 @@
 
 `POST /v1/answer`는 BE가 보낸 질문, 한국 기준 날짜와 게시판 범위를 받아 `answer`와 `notice_ids`를 반환한다. [요청·응답 규격](api.md#답변)은 그대로 유지한다. `/v1/reason`의 검색 및 계산 로직을 프로세스 안에서 호출한다. 별도로 주입한 `RagService`가 있으면 그 구현을 사용한다.
 
-## 로컬 실행
+## Ollama 로컬 실행
 
 1. 로컬 PostgreSQL에 pgvector, 크롤러 공지와 청크, BE 분석 ID 매핑을 준비한다. 검색용 임베딩과 실제 공지 수집은 별도 작업이다.
 2. Ollama에서 `gemma4:26b`를 준비한다. 모델 목록과 메모리 여유를 확인한다. 첫 로딩이 길어질 수 있어 BE 연동 전에 예열한다.
@@ -12,7 +12,7 @@
 ollama list
 ollama run gemma4:26b "준비 상태를 한 단어로 답해줘"
 uv sync --locked --group local --group morphology
-LOCAL_EMBEDDINGS=true QUERY_MODE=multi RERANKER_MODE=adaptive \
+LLM_PROVIDER=ollama LOCAL_EMBEDDINGS=true QUERY_MODE=multi RERANKER_MODE=adaptive \
   EVIDENCE_RECOVERY=adaptive ENTITY_LINKING=adaptive ANSWER_MODE=hybrid \
   uv run --locked --group local --group morphology uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
@@ -32,6 +32,36 @@ curl -fsS http://127.0.0.1:8001/v1/answer \
 
 DB 또는 답변 서비스 미연결, 모델 호출 실패, 시간 초과에는 503을 반환한다. 모델의 JSON 형식, 출처 번호 또는 종료 상태가 잘못된 경우 502를 반환한다. 서버의 `/health`는 모델 준비 여부를 확인하지 않는다.
 
+## 외부 모델로 전환
+
+`LLM_PROVIDER`는 서버를 시작할 때 읽는다. 기본값은 `ollama`다. OpenRouter를 쓰려면 다음 환경변수와 비밀 저장소에 등록한 `OPENROUTER_API_KEY`가 필요하다. `DATABASE_URL`과 BE 인증용 `AI_API_KEY`를 그대로 유지한다.
+
+```dotenv
+ANSWER_MODE=hybrid
+LLM_PROVIDER=openrouter
+OPENROUTER_MODEL=google/gemma-4-26b-a4b-it
+OPENROUTER_MAX_RETRIES=1
+OPENROUTER_CONCURRENCY=2
+ANSWER_TIMEOUT_SECONDS=8
+```
+
+- AI 서버를 재시작한다. 외부 모드에서 답변 생성을 켜면 키 누락, 공백이 포함된 키, BE와 동일한 키를 시작 시 거부한다. 설정 검사는 키의 유효성이나 잔액을 확인하지 않는다.
+- OpenRouter는 답변 생성만 맡는다. 임베딩, 리랭커, 형태소 분석 설정과 모델 캐시는 그대로 필요하다. 외부 모드에서는 로컬 Ollama를 실행할 필요가 없다. 로컬로 복귀하려면 Ollama 모델을 준비하고 `LLM_PROVIDER=ollama`를 설정해 재시작한다. 장애 시 다른 제공자로 자동 전환하지 않는다.
+- 외부 호출 전에 팀의 데이터 전송 범위와 예산을 확인한다. 질문, 기준 날짜, 공지 제목·유형·발췌문과 해당 질문에 필요한 계산·조건을 HTTPS로 보낸다. 휴대전화, 이메일, 주민등록번호 형태와 20으로 시작하는 10자리 학번 형태를 가린다. 이름 등 모든 개인정보를 식별할 수는 없다. 공개 자료와 식별 정보를 제거한 질문으로 검증한다.
+- [OpenRouter 제공자 설정](https://openrouter.ai/docs/guides/routing/provider-selection)에서 `data_collection=deny`와 `require_parameters=true`를 요청한다. OpenRouter가 조건에 맞는 추론 업체를 선택한다. 데이터 보관 정책은 별도로 검토한다. 사내 인증 키, DB 주소와 BE 공지 ID 매핑은 요청에 넣지 않는다.
+- 요청 목적지는 `https://openrouter.ai/api/v1/chat/completions`로 고정한다. 리디렉션과 환경변수 기반 HTTP 프록시를 사용하지 않는다. `OPENROUTER_MODEL`에는 추론 옵션과 [JSON Schema](https://openrouter.ai/docs/guides/features/structured-outputs)를 지원하는 모델 ID를 지정한다. 비스트리밍, temperature 0, 최대 256 출력 토큰, reasoning 비활성화를 요청한다. C~G는 공지 번호를 제한한 스키마를 사용한다. 모든 방식에서 같은 답변 파서로 출처 번호를 다시 확인한다.
+
+### 시간 제한과 비용
+
+- `OPENROUTER_CONCURRENCY`는 프로세스당 동시 요청 수(1~16)다. `ANSWER_TIMEOUT_SECONDS`에 검색, 슬롯 대기, 호출, 재시도 대기를 모두 포함한다.
+- 연결 실패와 HTTP 429·502·503·504에 한해 `OPENROUTER_MAX_RETRIES`(0~2)만큼 재시도한다. [Retry-After](https://openrouter.ai/docs/api/reference/errors-and-debugging)가 없으면 0.25초부터 두 배씩 기다린다. 429 대기 중 같은 인스턴스의 후속 호출은 503으로 종료한다. 인증·잔액 오류나 읽기 시간 초과는 재시도하지 않는다. 중복 과금 우려가 있으면 0으로 설정한다.
+- 모델 응답이 정상 종료되고 토큰 정보가 확인되면 `input_tokens`, `output_tokens`, `cost_usd`, `cost_source`를 기록한다. OpenRouter의 [usage.cost](https://openrouter.ai/docs/cookbook/administration/usage-accounting)가 있으면 `reported`로 기록한다. 없으면 `OPENROUTER_INPUT_USD_PER_MILLION`과 `OPENROUTER_OUTPUT_USD_PER_MILLION`에 지정한 100만 토큰당 달러 단가로 추산한다(`estimated`). 단가는 둘 다 설정하거나 둘 다 비워 둔다. 단가가 없으면 `unknown`, 로컬은 외부 API 비용 0(`local_api`)이다.
+- 성공 응답의 로그만으로 실패한 시도나 재시도에 대한 청구액까지 확인할 수 없다. 총 비용과 지출 한도는 공급자 계정에서 확인한다. BE 응답에는 비용이나 토큰 수를 추가하지 않는다.
+
+### 전환 검증
+
+`uv run --locked pytest tests/test_llm_provider.py tests/test_generation.py`로 제공자 선택, 출처 변환, 오류 매핑과 재시도를 확인한다. 외부 호출은 모의 응답을 사용한다. 실제 배포 전에는 동일한 질문과 공지를 사용해 출처 일치, 응답 완료 시간과 비용을 각각 확인한다. BE의 안내 문구와 빈 출처가 반환되는 경우도 별도로 확인한다.
+
 ## 답변 경로
 
 공통으로 게시판과 출처 범위를 확인한다. 계산 근거가 빠지거나 결과가 부분적이면 판단을 보류한다. 계산 규칙에 해당하지 않는 일반 사실 질문은 본문과 첨부 근거로 답한다. 명시한 공지의 학년·재학 자격 질문은 신청 기간 판단과 구분한다.
@@ -40,7 +70,7 @@ DB 또는 답변 서비스 미연결, 모델 호출 실패, 시간 초과에는 
 | --- | --- | --- |
 | A | `basic` | 근거와 질문을 주고 JSON 형식을 지시 |
 | B | `few_shot` | 응답과 판단 보류 예시 추가 |
-| C | `structured` | Ollama JSON 스키마와 출처 번호 범위 적용 |
+| C | `structured` | JSON 스키마와 출처 번호 범위 적용 |
 | D | `evidence` | C에 조건·시각 및 공지별 근거 구분 지시 추가 |
 | E | `calculation` | D에 서버가 확정한 값, 단위, 대상, 비교값 추가 |
 | F | `adaptive` | E에 날짜·숫자·비교·목록·사실 질문별 지시 추가 |
@@ -48,7 +78,7 @@ DB 또는 답변 서비스 미연결, 모델 호출 실패, 시간 초과에는 
 
 - 모델은 요청별로 번호를 붙인 공지 자료만 받는다. 복구한 발췌문을 우선 제공한다. 모델이 반환한 번호를 해당 요청의 BE 분석 ID로 변환한다. 범위 밖의 번호, 불리언, 문자열 번호는 거부하고 중복 번호는 제거한다.
 - 비교를 직접 답할 때는 비교에 사용한 공지를 모두 인용한다. 목록은 선택한 공지만 인용한다. 근거가 부족하면 추가 정보를 요청하고 출처는 비운다.
-- 모델 요청은 프로세스별로 한 번에 하나씩 처리한다. 8,192토큰 문맥과 최대 256토큰 출력을 설정한다. 자료는 최대 20개, 일반 사실은 상위 5개를 사용한다. 시스템 지시와 사용자 입력의 합이 UTF-8 7,500바이트를 초과하면 보류한다. 바이트 상한은 입력 길이를 보수적으로 제한하기 위한 값이다.
+- Ollama는 프로세스별로 한 번에 하나씩 처리한다. 로컬 모델에 8,192토큰 문맥과 최대 256토큰 출력을 설정한다. 자료는 최대 20개, 일반 사실은 상위 5개를 사용한다. 시스템 지시와 사용자 입력의 합이 UTF-8 7,500바이트를 초과하면 보류한다. 바이트 상한은 입력 길이를 보수적으로 제한하기 위한 값이다.
 - 모델이 실제 문장마다 근거를 따랐는지는 별도로 검증해야 한다. 출처 번호 검사는 인용 가능한 공지의 범위만 제한한다. 긴 공지의 뒷부분은 입력에서 잘릴 수 있다. 현지 시각이 필요한 질문에는 BE의 날짜만으로 분 단위 잔여 시간을 확정할 수 없다.
 
 - G에서 단일 근거의 학년·학과·재학 상태 판정과 신청 대상 문구가 확인되면 일치한 조건 또는 불일치한 조건을 원문과 함께 안내한다. 다른 조건을 알 수 없거나 평점·기간·서류 등도 물으면 이 경로만으로 자격을 확정하지 않는다.
@@ -133,3 +163,26 @@ G의 최종 처리 경로는 직접 답변 1,276건, 모델 528건, 모델 호�
 ### 기간과 남은 일수 구분
 
 ‘시작~종료까지’로 표현한 기간을 남은 시간으로 잘못 안내하는 경우를 수정했다. 계산과 답변 표시가 같은 기간 판별 함수를 사용한다. 일반 물결표, 수학 기호, 전각 물결표, ‘부터’와 오늘 기준의 잔여 일수를 구분하는 별도 테스트 7건 중 수정 전 4건, 수정 후 7건이 통과했다. 15,400건의 답변·출처 동시 일치 건수는 유지됐다.
+
+## 개인정보 마스킹과 회귀 검증
+
+`app/privacy.py`의 `mask_text`는 국내 휴대전화와 한국 국제번호 표기, 이메일, 주민등록번호 형태와 20으로 시작하는 10자리 학번을 가린다. 학번은 입학 연도 뒤의 공백·하이픈과 뒤 여섯 자리의 추가 구분자 한 곳을 지원한다. 공지 번호·금액·시각으로 구분되는 숫자는 보존한다. 비교에만 전각 숫자와 대시를 정규화한다.
+
+- 질문·제목·본문과 복구 근거는 JSON 직렬화나 발췌 전에 처리한다. OpenRouter로 보낼 시스템·사용자 메시지를 전송 직전에 다시 검사한다. 원본 DB, 내부 공지 ID와 응답 스키마는 변경하지 않는다.
+- `mask_texts`는 입력 순서와 길이를 유지한다. 추후 외부 임베딩이나 재정렬을 연결할 때 전송할 텍스트 배열에 적용할 수 있다. 이번 PR은 해당 외부 호출을 추가하지 않는다.
+- 패턴 기반이라 이름, 주소, 일부만 남은 식별자, 임의로 변형된 표기를 모두 탐지할 수 없다. 개인정보 검수 대상은 계속 수집·검색 단계에서 제외한다.
+
+### 검증 결과
+
+비공개 합성 세트 privacy-32의 100문항을 각각 질문·공지 제목·본문에 넣고 모의 HTTP 전송 직전 문자열을 기대값과 대조했다. 세 위치에서 모두 일치해야 통과한다. 기준 커밋은 `d8faea2`다.
+
+| 유형 | 수정 전 | 수정 후 |
+|---|---:|---:|
+| 국제번호 | 0/25 | 25/25 |
+| 학번 | 1/25 | 25/25 |
+| 국내 전화·이메일 등 기본 형식 | 13/15 | 15/15 |
+| 혼합 | 0/15 | 15/15 |
+| 공개 숫자 보존 | 14/20 | 20/20 |
+| 합계 | 28/100 | 100/100 |
+
+기존 2,200문항과 A~G 조합의 저장 응답 15,400건을 두 제공자 형식으로 재생했다. 동일 응답을 넣은 변경 전후의 처리 경로·답변·출처 ID·토큰 수가 모두 일치했다. 과거 최종 기록과 다른 26건은 수정 전에도 동일하며 같은 요청에 여러 응답이 저장된 경우다. 새 추론과 실제 청구는 발생하지 않았다. 단위 검증은 `uv run --locked pytest tests/test_privacy.py tests/test_llm_provider.py`로 실행한다.

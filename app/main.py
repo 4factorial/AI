@@ -16,7 +16,9 @@ from pydantic import ValidationError
 from app.analysis.notice import analyze_notice
 from app.config import Settings
 from app.db.pool import Database
-from app.generation.ollama import GenerationError, Ollama, Unavailable
+from app.generation.ollama import Ollama
+from app.generation.openrouter import OpenRouter
+from app.generation.provider import GenerationError, Unavailable
 from app.generation.service import AnswerService
 from app.providers import Encoder, LocalEncoder, RagService
 from app.reasoning.engine import ReasonRequest, ReasonResult
@@ -85,8 +87,11 @@ def create_app(
             async with httpx.AsyncClient(
                 trust_env=False, follow_redirects=False
             ) as client:
+                provider = (
+                    OpenRouter if settings.llm_provider == "openrouter" else Ollama
+                )
                 api.state.answers = AnswerService(
-                    api.state.retriever, settings, Ollama(client, settings)
+                    api.state.retriever, settings, provider(client, settings)
                 )
                 try:
                     yield

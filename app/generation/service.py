@@ -8,11 +8,12 @@ from datetime import date, datetime
 from pydantic import Field, StrictInt, ValidationError
 
 from app.analysis.dates import KST
-from app.analysis.notice import CONTACT, analyze_notice, fields
+from app.analysis.notice import analyze_notice, fields
 from app.config import AnswerMode, Settings
 from app.generation.coverage import CHECKS, needs_explanation, slots_cover
-from app.generation.ollama import GenerationError, Ollama, Unavailable
 from app.generation.prompt import build
+from app.generation.provider import GenerationError, LLMProvider, Unavailable
+from app.privacy import mask_text
 from app.reasoning.engine import QUOTED, ReasonRequest, ReasonResult
 from app.reasoning.facts import compact, period_query
 from app.reasoning.open_list import answer_list
@@ -86,7 +87,7 @@ def render(req: ReasonRequest, result: ReasonResult) -> RagResult | None:
     if result.status != "computed" or needs_explanation(req, result):
         return None
     ids = result.selected_ids
-    titles = {h.analysis_id: CONTACT.sub("[비공개]", h.title) for h in result.evidence}
+    titles = {h.analysis_id: mask_text(h.title) for h in result.evidence}
     if not ids or not set(ids) <= titles.keys():
         return None
     value, unit = result.value, result.unit
@@ -168,7 +169,7 @@ def parse(content: str, ids: list[int]) -> RagResult:
         return abstain()
     return finalize(
         RagResult(
-            answer=CONTACT.sub("[비공개]", draft.answer),
+            answer=mask_text(draft.answer),
             notice_ids=list(dict.fromkeys(ids[n - 1] for n in draft.refs)),
         )
     )
@@ -197,7 +198,7 @@ def include_target(
 
 
 async def generate(
-    req: ReasonRequest, result: ReasonResult, mode: AnswerMode, model: Ollama
+    req: ReasonRequest, result: ReasonResult, mode: AnswerMode, model: LLMProvider
 ) -> Outcome:
     if mode == "off":
         raise Unavailable
@@ -243,7 +244,7 @@ async def generate(
 
 
 class AnswerService:
-    def __init__(self, retriever: Retriever, settings: Settings, model: Ollama):
+    def __init__(self, retriever: Retriever, settings: Settings, model: LLMProvider):
         self.retriever = retriever
         self.settings = settings
         self.model = model
