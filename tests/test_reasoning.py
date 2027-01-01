@@ -933,3 +933,12 @@ async def test_repeated_course_end_must_agree_even_after_metadata(extra, expecte
 async def test_course_dates_merge_only_consistent_fields(body, expected):
     result = await solve("수업 종료는 언제야?", body)
     assert result.value == expected
+
+
+@pytest.mark.anyio
+async def test_pending_course_event_cannot_confirm_a_deadline():
+    result = await solve(
+        "신청 마감은 언제야?",
+        "신청기간: 2028-02-23~2028-02-28 (연장: 2028-03-03) (수업 종료 후 확정 예정)",
+    )
+    assert result.status == "insufficient" and result.value is None

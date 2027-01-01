@@ -128,7 +128,8 @@ REPEATED_BOUND = re.compile(
     r"(?:일시|일자|일|날짜|시각|시간)?(?:[:：]|(?=\d))"
 )
 OTHER_SCHEDULE = re.compile(
-    r"(?:수업|교육|수학|강의|시험|행사|면접)(?:시작|종료|기간|일정)|개강|종강"
+    r"(?:(?:수업|교육|수학|강의|시험|행사|면접)(?:시작|종료|기간|일정)|개강|종강)"
+    r"(?:일시|일자|일|날짜|시각|시간)?(?=[:：]|\d)"
 )
 EXTENSION = re.compile(
     r"^(?:까지)?[,./※]*(?:[(\[])?(?:기한|기간|마감일)?(?:연장(?:후|기한|마감)?[:：]?|"
@@ -137,8 +138,11 @@ EXTENSION = re.compile(
 
 
 def _next_section(tail: str) -> bool:
-    if ADMIN_SCHEDULE.match(tail) or LABEL.match(
-        re.sub(FIELD_PREFIX, "", tail, count=1)
+    heading = re.sub(FIELD_PREFIX, "", tail, count=1)
+    if (
+        ADMIN_SCHEDULE.match(tail)
+        or LABEL.match(heading)
+        or OTHER_SCHEDULE.match(heading)
     ):
         return True
     if NEXT_SECTION.match(tail):
@@ -316,10 +320,11 @@ def merge_bound(expected: Point, value: str) -> Point:
 def _application_field(label: str, value: str, posted: date, strict: bool) -> Window:
     if not strict:
         return parse_window(label, value, posted)
+    # Limit only the scope of repeated labels. The parser still needs the
+    # full tail to distinguish a separate event from a conditional extension.
     other = OTHER_SCHEDULE.search(value)
-    if other:
-        value = value[: other.start()].rstrip("-–—•▪●○▶■([")
-    fields = list(REPEATED_BOUND.finditer(value))
+    limit = other.start() if other else len(value)
+    fields = list(REPEATED_BOUND.finditer(value, 0, limit))
     if not fields:
         return parse_window(label, value, posted, strict=True)
     start, end = parse_window(label, value[: fields[0].start()], posted, strict=True)

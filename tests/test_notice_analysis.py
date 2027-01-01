@@ -518,3 +518,28 @@ def test_repeated_application_dates_can_add_a_clock(suffix, clock):
 def test_conflicting_application_date_or_clock_withheld(suffix):
     result = analyze(f"신청기간: 2026-12-02~2026-12-08 16:00\n- {suffix}")
     assert result.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "수업 종료 후 확정 예정",
+        "강의 시작 후 확정 예정",
+        "종강 후 검토 예정",
+        "면접 일정에 따라 변경 예정",
+    ],
+)
+def test_event_in_condition_does_not_hide_unconfirmed_extension(note):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 2026-12-10) ({note})")
+    assert result.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    ["수업 종료일: 12월 20일", "수업 기간: 12월 12일~12월 20일", "종강: 12월 20일"],
+)
+def test_following_course_fields_do_not_change_repeated_application_dates(schedule):
+    result = analyze(
+        f"신청기간: 12월 2일~12월 8일 (연장: 12월 10일)\n- 종료일: 12월 10일\n- {schedule}\n- 종료일: 12월 20일"
+    )
+    assert result.application_end_at.date() == date(2026, 12, 10)
