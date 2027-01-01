@@ -8,7 +8,7 @@ BE의 `RagClient`는 답변 API를 호출한다. 공지 분석과 검색은 AI �
 | --- | --- | --- |
 | GET /health | 없음 | 프로세스가 동작하면 200. 모델 준비 여부는 검사하지 않는다. |
 | GET /v1/health/database | 내부 상태 확인 | Bearer 인증 후 DB와 pgvector 조회 가능 여부 확인. 미설정 또는 장애 시 503 |
-| POST /v1/embeddings | 내부 임베딩 | 로컬 모델 활성화 시 벡터 반환 |
+| POST /v1/embeddings | 내부 임베딩 | 로컬 또는 OpenRouter 임베딩 벡터 반환 |
 | POST /v1/search | 내부 근거 검색 | [질문별 검색 전략과 반환 필드](retrieval.md) |
 | POST /v1/reason | 내부 계산 | [날짜·숫자 계산과 복수 문서 추론](reasoning.md) |
 | POST /v1/answer | answer | [로컬 Gemma 또는 확정 계산값으로 답변한다.](answer-generation.md) 기본 설정은 비활성 상태다. |
@@ -24,7 +24,7 @@ BE의 `RagClient`는 답변 API를 호출한다. 공지 분석과 검색은 AI �
 {"model":"Qwen/Qwen3-Embedding-0.6B","input":["장학금 모집 안내","도서관 운영 안내"]}
 ```
 
-응답에는 `object="list"`, `model`, `data`가 있다. 각 항목에 `object="embedding"`, 0부터 시작하는 `index`, 1,024개 실수 배열 `embedding`을 담는다. 빈 입력 배열은 허용하지 않는다. 요청당 1~64개, 각 문자열은 양 끝 공백 제거 후 1~8,192자다. 서버는 질문과 문서를 구분하지 않으며 별도 검색 지시문을 붙이지 않는다. 모델은 앞 512토큰까지 처리한다. 서로 다른 모델로 만든 벡터는 같은 차원이어도 분리해서 저장한다.
+응답에는 `object="list"`, `model`, `data`가 있다. 각 항목에 `object="embedding"`, 0부터 시작하는 `index`, 1,024개 실수 배열 `embedding`을 담는다. 빈 입력 배열은 허용하지 않는다. 요청당 1~64개, 각 문자열은 양 끝 공백 제거 후 1~8,192자다. 서버는 질문과 문서를 구분하지 않으며 별도 검색 지시문을 붙이지 않는다. 로컬 Qwen3는 앞 512토큰까지 처리한다. [외부 임베딩](retrieval-provider.md)에서는 모델명으로 `baai/bge-m3`를 사용하고, 제공자 오류 시 503을 반환한다. 서로 다른 모델로 만든 벡터는 같은 차원이어도 분리해서 저장한다.
 
 ## 답변
 
