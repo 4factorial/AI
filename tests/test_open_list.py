@@ -401,3 +401,76 @@ async def test_over_budget_attachment_is_not_interpreted_as_no_restriction(
     async with api.router.lifespan_context(api):
         result = await api.state.answers.answer("오늘 10시 접수 중인 교내 공모전", DAY)
     assert not result.notice_ids and "후보 1건" in result.answer
+
+
+@pytest.mark.parametrize("swap", [True, False])
+@pytest.mark.parametrize(
+    "partial",
+    [
+        "신청 시작일: 2028-03-01 09:00",
+        "신청 기간: 2028-03-01 09:00 ~ 2028-03-05 16:00",
+        "접수시간: 매일 09:00~16:00",
+    ],
+)
+def test_daily_hours_preserved_in_either_source(swap, partial):
+    a, b = "접수기간: 2028-03-01~2028-03-05 매일 09:00~16:00", partial
+    if swap:
+        a, b = b, a
+    row = listing(a, attachment=b)
+    assert decide(row, at=time(9))
+    assert decide(row, at=time(16))
+    assert decide(row, at=time(16, 0, 1)) is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "접수기간: 2028-03-01 09:00 ~ 2028-03-05 매일 09:00~16:00",
+        "접수기간: 2028-03-01 ~ 2028-03-05 16:00 매일 09:00~16:00",
+        "접수기간: 2028-03-01 09:00 ~ 2028-03-05 16:00 매일 09:00~16:00",
+    ],
+)
+def test_explicit_daily_label_narrows_matching_timestamps(body):
+    row = listing(body)
+    assert decide(row, at=time(11))
+    assert decide(row, at=time(20)) is None
+
+
+@pytest.mark.parametrize(
+    "attachment",
+    [
+        "신청 시작일: 2028-03-01 08:00",
+        "접수기간: 2028-03-01~2028-03-05 매일 09:00~17:00",
+        "첨부 안내\n접수시간: 10:00~16:00",
+    ],
+)
+def test_conflicting_attachment_does_not_widen_daily_hours(attachment):
+    with pytest.raises(Uncertain):
+        decide(
+            listing(
+                "접수기간: 2028-03-01~2028-03-05 매일 09:00~16:00",
+                attachment=attachment,
+            )
+        )
+
+
+def test_standalone_application_hours_but_not_interview_hours_restrict_listing():
+    body = "신청기간: 2028-03-01~2028-03-05"
+    row = listing(body, attachment="접수시간: 09:00~16:00\n면접시간: 18:00~19:00")
+    assert decide(row, at=time(9))
+    assert decide(row, at=time(18)) is None
+    assert decide(listing(body, attachment="면접시간: 18:00~19:00"), at=time(9))
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "접수시간: 평일 09:00~16:00",
+        "신청시간: 매일 09:00~16:00 (점심시간 12:00~13:00 제외)",
+        "접수시간: 09:00~16:00 (주말 제외)",
+    ],
+)
+def test_simple_clock_cannot_confirm_weekdays_or_breaks(note):
+    row = listing("접수기간: 2028.03.01~2028.03.05", attachment=note)
+    with pytest.raises(Uncertain):
+        decide(row, at=time(12, 30))
