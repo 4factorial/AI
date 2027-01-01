@@ -46,14 +46,24 @@ def create_app(
     reranker: Reranker | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
+    local_encoder = None
     if encoder is None and settings.local_embeddings:
-        encoder = LocalEncoder(settings)
+        encoder = local_encoder = LocalEncoder(settings)
 
+    local_reranker = None
     if reranker is None and settings.reranker_mode != "off":
-        reranker = LocalReranker(settings.embedding_device)
+        reranker = local_reranker = LocalReranker(settings.embedding_device)
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
+        # Loading takes longer than the answer timeout, so do it before serving.
+        if local_encoder is not None:
+            await asyncio.to_thread(local_encoder.encode, ["준비"])
+        if local_reranker is not None:
+            try:
+                await asyncio.to_thread(local_reranker.score, "준비", ["준비"])
+            except Exception as exc:  # noqa: BLE001 - search works without reranking
+                logger.warning("Reranker preload failed type=%s", type(exc).__name__)
         if settings.database_url is None:
             yield
             return
