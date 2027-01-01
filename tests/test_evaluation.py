@@ -570,3 +570,19 @@ def test_remaining_operands_do_not_override_arithmetic(text, expected):
         q = item(value=v, reference=f"{v}일")
         result = evaluate(q, response(answer=text), 0.99, True)
         assert result[4].passed is result[-1].passed is (v == expected)
+
+
+@pytest.mark.parametrize(
+    "answer,correct",
+    [
+        ("차이는 4일입니다. 즉 5일입니다.", False),
+        ("차이는 4일입니다. 즉 4일입니다.", True),
+        ("차이는 4일입니다.\n즉, 5일입니다.", False),
+        ("합계는 4일입니다. 다시 말해 5일입니다.", False),
+        ("차이는 5일입니다. 즉 4일입니다.", False),
+    ],
+)
+def test_restatements_must_agree_with_the_result(answer, correct):
+    q = item(value=4, reference="4일")
+    result = evaluate(q, response(answer=answer), 0.99, True)
+    assert result[4].passed is result[-1].passed is correct
