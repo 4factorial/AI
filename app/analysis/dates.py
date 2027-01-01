@@ -105,8 +105,8 @@ ADMIN_PREFIX = re.compile(
     r"(?:대상자|서류|명단|공문|대학|서|자|[()·:/])*$"
 )
 NEXT_SECTION = re.compile(
-    r"^(?:까지)?[,/·;]*(?:(?:행사|교육|강의|수업|발표|면접|심사|시험|납부|발대식|선발|결과|합격자|합격)"
-    r"|(?:소속|각)?대학|추천|공문|신청방법|접수방법|문의|장소|대상|유의사항)"
+    r"^(?:까지)?[,/·;]*[-–—]?(?:(?:행사|교육|강의|수업|발표|면접|심사|시험|납부|발대식|선발|결과|합격자|합격)"
+    r"|(?:소속|각)?대학|추천|공문|신청방법|접수방법|제출처|신청양식|제출양식|문의|장소|대상|유의사항)"
 )
 EXTENSION = re.compile(
     r"^(?:까지)?[,./※]*(?:[(\[])?(?:기한|기간|마감일)?(?:연장(?:후|기한|마감)?[:：]?|"
@@ -157,6 +157,8 @@ def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
         raise ValueError("missing extension date")
     new, remaining = point(value, old.at.date(), old)
     if strict:
+        # In "(1월 5일까지 연장)" the suffix completes the replacement date.
+        remaining = re.sub(r"^(?:까지|로서|로)연장[)\]]?", "", remaining)
         remaining = _skip_duration(remaining)
         _check_closing_tail(remaining)
     if new.at.date() < old.at.date() or (

@@ -30,7 +30,7 @@ def window(hit: Evidence, today: date) -> Window:
         compact(body),
     ):
         raise Uncertain
-    result = application_window(body, today)
+    result = application_window(body, today, strict=True)
     if not result or not any(result):
         raise Uncertain
     return result
@@ -209,7 +209,9 @@ def period_query(q: str) -> Period | None:
     pair = bounds or between
     if pair:
         left, right = pair.groups()
-        if left.endswith(("오늘", "지금", "현재")) and not qualifiers:
+        if not qualifiers and (
+            left.endswith(("오늘", "지금", "현재")) or STAMP.search(left)
+        ):
             return None
         return Period(text, (left, right), bool(bounds), qualifiers)
     if "기간" in text and not (
@@ -250,12 +252,14 @@ def temporal(
     q: str, hit: Evidence, today: date, at: time | None
 ) -> tuple[Value, str | None]:
     ref = reference(q)
-    if ref and re.search("마감|시한|지각|시작|개강|종강", q):
-        point = _endpoint(q, hit, today)
-        if not point.timed or point.at.second:
-            raise Uncertain
-        return (point.at - ref) // timedelta(minutes=1), "분"
-    if re.search("며칠|몇일|몇분|몇시간", q):
+    if ref is not None:
+        today, at = ref.date(), ref.time()
+    # An explicit timestamp sets the clock. Only a difference question without
+    # a requested unit defaults to minutes (including signed late submissions).
+    difference = ref is not None and re.search(
+        "차이|지각|초과한시간|얼마나남|남은시간", q
+    )
+    if re.search("며칠|몇일|몇분|몇시간", q) or difference:
         days = _period_days(q, hit, today)
         if days is not None:
             if "몇분" in q or "몇시간" in q:

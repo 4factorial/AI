@@ -186,7 +186,7 @@ def check(
         if re.search(
             r"(?:신청|접수|지원)\s*(?:기간|기한|마감)\s*[:：]?\s*20\d\d", body
         ):
-            start, end = application_window(body, today) or (None, None)
+            start, end = application_window(body, today, strict=True) or (None, None)
             if (start and start.at.date() > today) or (end and end.at.date() < today):
                 checks["open"] = False
             elif (
