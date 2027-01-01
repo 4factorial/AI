@@ -7,12 +7,19 @@ from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from time import perf_counter
 
+import httpx
 import psycopg
 from psycopg import errors
 
 from app.config import Settings
 from app.db.repository import Chunk, Repository, vector_literal
 from app.providers import Encoder, LocalEncoder
+from app.retrieval.openrouter import (
+    OpenRouterEncoder,
+    RetrievalClient,
+    RetrievalError,
+    encode_texts,
+)
 
 TRANSIENT_DB = (
     errors.DeadlockDetected,
@@ -51,17 +58,21 @@ async def retry[T](
 
 
 async def process_batch(
-    repo: Repository, encoder: Encoder, chunks: list[Chunk], retries: int, stats: Stats
+    repo: Repository,
+    encoder: Encoder | OpenRouterEncoder,
+    chunks: list[Chunk],
+    retries: int,
+    stats: Stats,
 ):
     async def encode():
-        vectors = await asyncio.to_thread(encoder.encode, [c.body for c in chunks])
+        vectors = await encode_texts(encoder, [c.body for c in chunks])
         if len(vectors) != len(chunks):
             raise ValueError("Encoder output count mismatch")
         return vectors
 
     try:
         vectors = await retry(encode, (TimeoutError, ConnectionError), retries, stats)
-    except (TimeoutError, ConnectionError, ValueError):
+    except (TimeoutError, ConnectionError, ValueError, RetrievalError):
         stats.failed += len(chunks)
         return
 
@@ -90,7 +101,7 @@ async def process_batch(
 
 async def run_once(
     settings: Settings,
-    encoder: Encoder | None,
+    encoder: Encoder | OpenRouterEncoder | None,
     *,
     dry_run: bool = False,
     limit: int | None = None,
@@ -122,7 +133,7 @@ async def run_once(
         )
 
     async with await retry(connect, (psycopg.OperationalError,), retries, stats) as db:
-        repo = Repository(db, settings.crawl_source_id, settings.embedding_model)
+        repo = Repository(db, settings.crawl_source_id, settings.vector_model)
         if dry_run:
             async with db.transaction():
                 await db.execute("SET TRANSACTION READ ONLY")
@@ -203,40 +214,49 @@ async def main(args):
         if not settings.database_url:
             print('{"error":"DATABASE_URL required"}', flush=True)
             return 2
-        if not args.dry_run and not settings.local_embeddings:
-            print('{"error":"Set LOCAL_EMBEDDINGS=true for writes"}', flush=True)
-            return 2
-        encoder = None if args.dry_run else LocalEncoder(settings)
-        while True:
-            # Keep ownership of this pass's counters even if run_once raises.
-            stats = Stats()
-            start = perf_counter()
-            try:
-                stats = await run_once(
-                    settings,
-                    encoder,
-                    dry_run=args.dry_run,
-                    limit=args.limit,
-                    batch_size=args.batch_size,
-                    retries=args.retries,
-                    stats=stats,
-                )
-            except (asyncio.CancelledError, KeyboardInterrupt) as exc:
-                report(stats, args.dry_run, start, exc)
-                raise
-            except Exception as exc:  # noqa: BLE001 - report type only, never raw messages
-                report(stats, args.dry_run, start, exc)
-                if args.interval is None or not isinstance(
-                    exc, psycopg.OperationalError
-                ):
-                    return 1
-                # Reconnect with fresh counters and reacquire the lock next pass.
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+            encoder: Encoder | OpenRouterEncoder | None = None
+            if not args.dry_run:
+                if settings.embedding_provider == "openrouter":
+                    encoder = OpenRouterEncoder(RetrievalClient(client, settings))
+                elif settings.local_embeddings:
+                    encoder = LocalEncoder(settings)
+                else:
+                    print(
+                        '{"error":"Enable local or hosted embeddings for writes"}',
+                        flush=True,
+                    )
+                    return 2
+            while True:
+                # Keep ownership of this pass's counters even if run_once raises.
+                stats = Stats()
+                start = perf_counter()
+                try:
+                    stats = await run_once(
+                        settings,
+                        encoder,
+                        dry_run=args.dry_run,
+                        limit=args.limit,
+                        batch_size=args.batch_size,
+                        retries=args.retries,
+                        stats=stats,
+                    )
+                except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+                    report(stats, args.dry_run, start, exc)
+                    raise
+                except Exception as exc:  # noqa: BLE001 - report type only, never raw messages
+                    report(stats, args.dry_run, start, exc)
+                    if args.interval is None or not isinstance(
+                        exc, psycopg.OperationalError
+                    ):
+                        return 1
+                    # Reconnect with fresh counters and reacquire the lock next pass.
+                    await asyncio.sleep(args.interval)
+                    continue
+                report(stats, args.dry_run, start)
+                if args.interval is None:
+                    return int(stats.failed > 0)
                 await asyncio.sleep(args.interval)
-                continue
-            report(stats, args.dry_run, start)
-            if args.interval is None:
-                return int(stats.failed > 0)
-            await asyncio.sleep(args.interval)
     except Exception as exc:  # noqa: BLE001 - never print credentials or source text
         print(json.dumps({"error": type(exc).__name__}), flush=True)
         return 1

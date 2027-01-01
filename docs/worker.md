@@ -2,6 +2,8 @@
 
 크롤러가 저장한 청크 중 현재 사이트와 모델에 맞는 벡터가 없거나 본문 해시가 바뀐 항목을 처리한다. FastAPI와 독립적으로 실행한다. BE 공지 ID 발급 전에도 저장할 수 있다. 검색 시에는 BE ID가 필요하다.
 
+[OpenRouter 설정](retrieval-provider.md)을 쓰면 로컬 모델을 불러오지 않는다. 외부 요청 재시도는 OPENROUTER_MAX_RETRIES로 설정하며 --retries는 DB 및 로컬 실행에 적용한다.
+
 ## 실행
 
 [DB 연결과 권한](database.md)을 확인한다. Worker는 DATABASE_URL을 사용하며 TEST_DATABASE_URL을 대신 읽지 않는다. 예제의 쓰기 명령은 로컬 실습 DB에서 먼저 확인한다. 운영 주소와 인증 정보는 코드에 넣지 않는다.
@@ -30,7 +32,7 @@ LOCAL_EMBEDDINGS=true uv run --locked --group local python -m app.worker --inter
 | --- | --- | --- |
 | --dry-run | 꺼짐 | 읽기 전용 트랜잭션으로 건수만 조회한다. 모델을 불러오지 않는다. |
 | --limit | 시작 시 미처리 수 | 한 회차에서 시도할 최대 청크 수다. 양수만 허용한다. |
-| --batch-size | 32 | 한 묶음의 청크 수다. 1~100으로 설정한다. 인코더 내부 배치는 8이다. |
+| --batch-size | 32 | 한 묶음의 청크 수다. 1~100으로 설정한다. 로컬 인코더 내부 배치는 8이다. |
 | --retries | 2 | 최초 시도 후 재시도 횟수다. 0~5로 설정한다. |
 | --interval | 단발 | 회차 사이 대기 시간(초)이다. dry-run과 함께 쓸 수 없다. |
 

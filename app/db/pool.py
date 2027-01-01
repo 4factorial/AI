@@ -31,5 +31,5 @@ class Database:
     async def repository(self) -> AsyncIterator[Repository]:
         async with self.pool.connection() as db:
             yield Repository(
-                db, self.settings.crawl_source_id, self.settings.embedding_model
+                db, self.settings.crawl_source_id, self.settings.vector_model
             )

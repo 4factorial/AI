@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     embedding_model: str = Field(default="Qwen/Qwen3-Embedding-0.6B", min_length=1)
     embedding_device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
     local_embeddings: bool = False
+    embedding_provider: Literal["local", "openrouter"] = "local"
+    reranker_provider: Literal["local", "openrouter"] = "local"
+    retrieval_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    openrouter_rerank_chars: int = Field(default=384, ge=64, le=4096)
+    adaptive_candidates: int | None = Field(default=None, ge=1, le=50)
 
     database_url: SecretStr | None = Field(default=None, min_length=1)
     database_pool_size: int = Field(default=4, ge=1, le=32)
@@ -70,19 +75,52 @@ class Settings(BaseSettings):
     )
     answer_timeout_seconds: float = Field(default=8.0, gt=0, le=120)
 
+    @property
+    def active_embedding_model(self) -> str:
+        return (
+            "baai/bge-m3"
+            if self.embedding_provider == "openrouter"
+            else self.embedding_model
+        )
+
+    @property
+    def vector_model(self) -> str:
+        if self.embedding_provider == "openrouter":
+            return "openrouter:" + self.active_embedding_model
+        return self.embedding_model
+
     @model_validator(mode="after")
     def external_settings(self) -> Self:
-        if self.llm_provider == "openrouter" and self.answer_mode != "off":
+        if self.embedding_provider == "openrouter" and self.local_embeddings:
+            raise ValueError(
+                "Disable LOCAL_EMBEDDINGS when using OpenRouter embeddings"
+            )
+        if self.reranker_provider == "openrouter" and self.entity_linking == "reranker":
+            raise ValueError(
+                "Reranker-only entity linking requires calibrated local logits"
+            )
+        if self.embedding_model.lower().startswith("openrouter:"):
+            raise ValueError("Reserved model namespace")
+        if (
+            (self.llm_provider == "openrouter" and self.answer_mode != "off")
+            or self.embedding_provider == "openrouter"
+            or (self.reranker_provider == "openrouter" and self.reranker_mode != "off")
+        ):
             secret = self.openrouter_api_key
             key = secret.get_secret_value() if secret else ""
             if not key or not key.isascii() or not key.isprintable() or " " in key:
                 raise ValueError("Set OPENROUTER_API_KEY to a valid bearer token")
             if secret == self.ai_api_key:
                 raise ValueError("Use separate credentials for BE and OpenRouter")
-            if (self.openrouter_input_usd_per_million is None) != (
-                self.openrouter_output_usd_per_million is None
-            ):
-                raise ValueError("Set both OpenRouter token prices or neither")
+        if (
+            self.llm_provider == "openrouter"
+            and self.answer_mode != "off"
+            and (
+                (self.openrouter_input_usd_per_million is None)
+                != (self.openrouter_output_usd_per_million is None)
+            )
+        ):
+            raise ValueError("Set both OpenRouter token prices or neither")
         return self
 
     @field_validator("ollama_url")

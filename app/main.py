@@ -23,6 +23,13 @@ from app.generation.service import AnswerService
 from app.providers import Encoder, LocalEncoder, RagService
 from app.reasoning.engine import ReasonRequest, ReasonResult
 from app.reasoning.service import reason
+from app.retrieval.openrouter import (
+    OpenRouterEncoder,
+    OpenRouterReranker,
+    RetrievalClient,
+    RetrievalError,
+    encode_texts,
+)
 from app.retrieval.policy import SearchRequest
 from app.retrieval.reranker import LocalReranker, Reranker
 from app.retrieval.service import InvalidQueryVector, Retriever, SearchResponse
@@ -44,8 +51,8 @@ def create_app(
     settings: Settings | None = None,
     *,
     rag: RagService | None = None,
-    encoder: Encoder | None = None,
-    reranker: Reranker | None = None,
+    encoder: Encoder | OpenRouterEncoder | None = None,
+    reranker: Reranker | OpenRouterReranker | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     local_encoder = None
@@ -53,11 +60,40 @@ def create_app(
         encoder = local_encoder = LocalEncoder(settings)
 
     local_reranker = None
-    if reranker is None and settings.reranker_mode != "off":
+    if (
+        reranker is None
+        and settings.reranker_mode != "off"
+        and settings.reranker_provider == "local"
+    ):
         reranker = local_reranker = LocalReranker(settings.embedding_device)
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+            remote = RetrievalClient(client, settings)
+            enc = encoder
+            rr = reranker
+            if enc is None and settings.embedding_provider == "openrouter":
+                enc = OpenRouterEncoder(remote)
+            if (
+                rr is None
+                and settings.reranker_provider == "openrouter"
+                and settings.reranker_mode != "off"
+            ):
+                rr = OpenRouterReranker(remote)
+            api.state.encoder = enc
+            try:
+                async with startup(api, enc, rr):
+                    yield
+            finally:
+                del api.state.encoder
+
+    @asynccontextmanager
+    async def startup(
+        api: FastAPI,
+        encoder: Encoder | OpenRouterEncoder | None,
+        reranker: Reranker | OpenRouterReranker | None,
+    ):
         # Loading takes longer than the answer timeout, so do it before serving.
         if local_encoder is not None:
             await asyncio.to_thread(local_encoder.encode, ["준비"])
@@ -80,6 +116,7 @@ def create_app(
                 mode=settings.reranker_mode,
                 candidates=settings.reranker_candidates,
                 query_mode=settings.query_mode,
+                adaptive_candidates=settings.adaptive_candidates,
             )
             if rag is not None or settings.answer_mode == "off":
                 yield
@@ -214,12 +251,18 @@ def create_app(
         return await asyncio.to_thread(analyze_notice, payload)
 
     @router.post("/embeddings")
-    def embeddings(payload: EmbeddingRequest) -> EmbeddingResponse:
-        if payload.model != settings.embedding_model:
+    async def embeddings(
+        request: Request, payload: EmbeddingRequest
+    ) -> EmbeddingResponse:
+        if payload.model != settings.active_embedding_model:
             raise HTTPException(400, "unsupported_model")
-        if encoder is None:
+        active = getattr(request.app.state, "encoder", encoder)
+        if active is None:
             raise HTTPException(503, "encoder_not_configured")
-        vectors = encoder.encode(payload.input)
+        try:
+            vectors = await encode_texts(active, payload.input)
+        except RetrievalError:
+            raise HTTPException(503, "embedding_unavailable") from None
         if len(vectors) != len(payload.input):
             raise HTTPException(502, "invalid_embedding_count")
         try:
