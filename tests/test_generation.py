@@ -443,3 +443,306 @@ def test_be_can_store_answer_and_source_ids():
         parse(json.dumps({"answer": "\x00", "refs": [1]}), [71])
     with pytest.raises(ValidationError):
         RagResult(answer="공지", notice_ids=[2**63])
+
+
+def eligibility_notice(body="신청 대상: 2학년 재학생", **fields):
+    return notice().model_copy(
+        update={
+            "body": body,
+            "condition_checks": {"grades": True, "enrollment": True},
+            **fields,
+        }
+    )
+
+
+def pending_eligibility(hit):
+    return result(
+        operation="unsupported",
+        status="unsupported",
+        value=None,
+        unit=None,
+        selected_ids=[],
+        evidence=[hit],
+    )
+
+
+def fake_model():
+    model = AsyncMock()
+    model.generate.return_value = Completion.model_validate(completion())
+    return model
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "part",
+    [
+        "신청 방법",
+        "신청 절차",
+        "접수 경로",
+        "신청 링크",
+        "제출 서류",
+        "문의처",
+        "참가비",
+        "면접 장소",
+        "자격 조건",
+    ],
+)
+async def test_deadline_alone_does_not_complete_multiple_requests(part):
+    req = ReasonRequest(
+        question=f"「별빛 연수」 신청 마감은 언제고 {part}은 뭐야?", today=TODAY
+    )
+    hit = notice().model_copy(update={"body": "마감: 2028-04-03\n신청 방법: 학교 포털"})
+    r = result(value="2028-04-03", unit=None, evidence=[hit])
+    model = fake_model()
+    out = await generate(req, r, "hybrid", model)
+    assert out.path == "model"
+    prompt = model.generate.await_args.args[0].prompt
+    assert "2028-04-03" in prompt and "학교 포털" in prompt and "확정된 계산" in prompt
+    assert part in prompt
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "question",
+    [
+        "재학생 자격이랑 절차 알려줘",
+        "재학생 신청 링크 알려줘",
+        "2학년 재학생인데 면접 필수야?",
+        "2학년 재학생 토익 500점으로 지원할 수 있나요?",
+        "2학년 재학생 GPA 2.5로 지원 가능?",
+        "2학년 재학생이고 한국사 3급이야. 지원 가능해?",
+        "재학생 해외 체류 경험도 조건이야?",
+        "2학년 재학생 신청할 수 있어? 봉사 시간도 필요해?",
+    ],
+)
+async def test_partial_checks_reach_model_with_conditions(question):
+    req = ReasonRequest(question="「별빛 연수」 " + question, today=TODAY)
+    model = fake_model()
+    out = await generate(
+        req, pending_eligibility(eligibility_notice()), "hybrid", model
+    )
+    assert out.path == "model"
+    prompt = model.generate.await_args.args[0].prompt
+    assert "부분 판정" in prompt and "학년" in prompt and "재학 상태" in prompt
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        "토익 750점 이상",
+        "평점 3.0 이상",
+        "봉사 시간 40시간 이상",
+        "면접 필수",
+        "소득 5분위 이하",
+    ],
+)
+async def test_other_notice_criteria_prevent_positive_shortcut(requirement):
+    req = ReasonRequest(
+        question="「별빛 연수」 2학년 재학생도 지원 가능해?", today=TODAY
+    )
+    r = pending_eligibility(
+        eligibility_notice("신청 대상: 2학년 재학생\n" + requirement)
+    )
+    model = fake_model()
+    out = await generate(req, r, "hybrid", model)
+    assert out.path == "model"
+    assert requirement in model.generate.await_args.args[0].prompt
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("title", ["별빛 연수", "숙명여자대학교 겨울 연수"])
+async def test_eligibility_retries_missing_title_and_rechecks_question(title):
+    req = ReasonRequest(
+        question=f"「{title}」 3학년 재학생도 지원 가능해?",
+        today=TODAY,
+        board="academic",
+        origin="attachment",
+    )
+    first = notice(10, "다른 겨울 공지", "academic")
+    match = eligibility_notice(title=title, board="academic")
+    svc = Mock(
+        search=AsyncMock(side_effect=[Mock(hits=[first]), Mock(hits=[match, match])])
+    )
+    provider = AnswerService(
+        svc, config(answer_mode="hybrid", evidence_recovery="adaptive"), fake_model()
+    )
+    r = await provider.gather(req)
+    assert svc.search.await_count == 2
+    query = svc.search.await_args.args[0]
+    assert query.question == ("별빛 연수" if title == "별빛 연수" else "숙대 동계 연수")
+    assert (query.board, query.origin, query.limit) == ("academic", "attachment", 10)
+    assert svc.search.await_args.kwargs["today"] == TODAY
+    assert r.candidate_ids == [10, 71] and r.added_ids == [71]
+    assert r.evidence[0].condition_checks["grades"] is False
+    assert match.condition_checks["grades"] is True
+    out = await generate(req, r, "hybrid", provider.model)
+    assert out.result.notice_ids == [71]
+    assert "일치하지 않습니다" in out.result.answer
+
+
+@pytest.mark.anyio
+async def test_retry_does_not_escape_inferred_board_or_origin():
+    req = ReasonRequest(
+        question="학사공지에서 「별빛 연수」 재학생 자격 알려줘",
+        today=TODAY,
+        origin="notice",
+    )
+    wrong_board = eligibility_notice(origin="notice")
+    wrong_origin = eligibility_notice(board="academic", analysis_id=128)
+    svc = Mock(
+        search=AsyncMock(
+            side_effect=[Mock(hits=[]), Mock(hits=[wrong_board, wrong_origin])]
+        )
+    )
+    model = fake_model()
+    r = await AnswerService(svc, config(answer_mode="hybrid"), model).gather(req)
+    assert not r.evidence and not r.added_ids
+    assert svc.search.await_args.args[0].board == "academic"
+    assert (await generate(req, r, "hybrid", model)).path == "abstain"
+    model.generate.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_eligibility_does_not_retry_a_resolved_notice():
+    req = ReasonRequest(question="「별빛 연수」 재학생 자격 알려줘", today=TODAY)
+    svc = Mock(search=AsyncMock(return_value=Mock(hits=[eligibility_notice()])))
+    r = await AnswerService(svc, config(answer_mode="hybrid"), fake_model()).gather(req)
+    svc.search.assert_awaited_once()
+    assert not r.added_ids and len(r.evidence) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("value,txt", [(-1, "1일 지났습니다."), (3, "3일 남았습니다.")])
+async def test_total_countdown_preserves_direction(value, txt):
+    req = ReasonRequest(
+        question="「별빛 연수」 신청 마감까지 총 며칠 남았어?", today=TODAY
+    )
+    out = await generate(req, result(value=value), "hybrid", fake_model())
+    assert out.path == "direct" and out.result.answer == txt
+
+
+@pytest.mark.anyio
+async def test_total_course_days_are_a_duration():
+    req = ReasonRequest(question="수업 시작부터 종료까지 총 며칠이야?", today=TODAY)
+    out = await generate(req, result(value=5), "hybrid", fake_model())
+    assert out.result.answer == "5일입니다."
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "time,rendered",
+    [
+        ("23:59:59", "23시 59분 59초"),
+        ("00:00:01", "00시 00분 01초"),
+        ("09:00:30", "09시 00분 30초"),
+        ("08:30:00", "08시 30분"),
+    ],
+)
+async def test_second_precision_deadline(time, rendered):
+    q = ReasonRequest(question="신청 마감 시각을 알려줘", today=TODAY)
+    r = result(value=f"2028-02-29T{time}+09:00", unit=None)
+    out = await generate(q, r, "hybrid", fake_model())
+    assert out.result.answer == f"2028년 02월 29일 {rendered}입니다."
+
+
+@pytest.mark.anyio
+async def test_comparison_preserves_nonzero_seconds():
+    r = result(
+        operation="compare",
+        value=None,
+        unit=None,
+        operands={71: "2028-02-29T23:59:59+09:00", 82: "2028-03-01T00:00:01+09:00"},
+        evidence=[notice(), notice(82, "푸른 연수")],
+    )
+    out = await generate(QUERY, r, "hybrid", fake_model())
+    assert "59초" in out.result.answer and "01초" in out.result.answer
+    assert out.result.notice_ids == [71, 82]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "question",
+    [
+        "「별빛 연수」 마감일은 언제야? 그리고 신청 방법은 뭐야?",
+        "「별빛 연수」 마감일과 접수 절차 알려줘",
+        "「별빛 연수」 마감일 알려줘, 접수 절차도 알려줘",
+        "「별빛 연수」 마감일까지 며칠 남았고 2학년도 신청 가능해?",
+    ],
+)
+async def test_same_notice_follow_up_uses_verified_date_and_source(question):
+    hit = notice().model_copy(
+        update={"body": "신청 마감: 2028-04-03\n신청 방법: 학교 포털\n신청 대상: 2학년"}
+    )
+    svc = Mock(search=AsyncMock(return_value=Mock(hits=[hit])))
+    model = fake_model()
+    service = AnswerService(
+        svc, config(answer_mode="hybrid", entity_linking="adaptive"), model
+    )
+    await service.answer(question, TODAY)
+    model.generate.assert_awaited_once()
+    prompt = model.generate.await_args.args[0].prompt
+    assert question in prompt and "확정된 계산" in prompt and "학교 포털" in prompt
+
+
+@pytest.mark.anyio
+async def test_missing_condition_dimension_uses_model():
+    hit = eligibility_notice(condition_checks={"grades": True})
+    req = ReasonRequest(
+        question="「별빛 연수」 2학년 휴학생도 지원할 수 있어?", today=TODAY
+    )
+    out = await generate(req, pending_eligibility(hit), "hybrid", fake_model())
+    assert out.path == "model"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("refs,expected", [([1], True), ([], False)])
+async def test_procedure_keeps_only_cited_target(refs, expected):
+    req = ReasonRequest(
+        question="「별빛 연수」 2학년 재학생인데 면접 필수야?", today=TODAY
+    )
+    hit = eligibility_notice("신청 대상: 2학년 재학생\n면접 필수")
+    model = fake_model()
+    model.generate.return_value = Completion.model_validate(
+        completion(json.dumps({"answer": "면접이 필수입니다.", "refs": refs}))
+    )
+    out = await generate(req, pending_eligibility(hit), "hybrid", model)
+    assert ("2학년 재학생" in out.result.answer) is expected
+    assert bool(out.result.notice_ids) is expected
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_real_title_retry_uses_original_grade(settings, test_url):
+    with psycopg.connect(test_url) as db:
+        db.execute((Path(__file__).parent / "fixtures" / "database.sql").read_text())
+        db.execute("UPDATE crawl.notices SET title='별빛 연수' WHERE notice_id='a'")
+        db.execute(
+            "UPDATE crawl.chunks SET body='별빛 연수\n신청 대상: 2학년 재학생' WHERE notice_id='a'"
+        )
+        db.execute(
+            "UPDATE crawl.chunks SET body='3학년 재학생 지원 조건을 알려줘' WHERE notice_id='b'"
+        )
+    app = create_app(
+        settings.model_copy(
+            update={"answer_mode": "hybrid", "query_mode": "conditions"}
+        )
+    )
+    req = ReasonRequest(
+        question="「별빛 연수」 3학년 재학생 지원 조건을 알려줘",
+        today=TODAY,
+        limit=1,
+        board="general",
+        origin="attachment",
+    )
+    async with app.router.lifespan_context(app):
+        outcome = await app.state.answers.gather(req)
+    assert outcome.candidate_ids == [82, 71] and outcome.added_ids == [71]
+    assert outcome.evidence[0].condition_checks == {"grades": False, "enrollment": True}
+
+
+@pytest.mark.anyio
+async def test_today_to_deadline_is_a_countdown_not_a_course_duration():
+    req = ReasonRequest(question="오늘부터 마감까지 총 며칠이야?", today=TODAY)
+    out = await generate(req, result(value=6), "hybrid", fake_model())
+    assert out.result.answer == "6일 남았습니다."
