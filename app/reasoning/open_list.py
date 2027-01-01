@@ -3,7 +3,7 @@
 import asyncio
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from itertools import groupby
 
@@ -280,15 +280,27 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
         ):
             sources = []
         if not v.revised or v.start:
+            start = v.start
             clock = v.clock_only or v.start
             rule = v.hours
             until_only = v.until_only
         else:
-            # A new daily clock supersedes the previous hours. The original
-            # starting date still bounds eligibility, even after an extension.
-            clock = None if v.hours.weekly else v.clock_only or clock
+            # Replace both the daily filter and the absolute opening bound.
+            # The correction's posting date is never the start of the period.
+            if v.hours.weekly:
+                clock = None
+                if start:
+                    start, _ = weekly_bounds(
+                        (Point(start.at, False), None), v.hours.weekly
+                    )
+            elif v.clock_only:
+                clock = v.clock_only
+                if start:
+                    start = replace(
+                        clock,
+                        at=datetime.combine(start.at.date(), clock.at.time(), KST),
+                    )
             rule = rule.revised(v.hours, replaces_clock=v.clock_only is not None)
-        start = v.start or (start if v.revised else None)
         if v.end is not None:
             end = v.end
         elif v.clock_only and v.clock_only.daily_close is not None and end:

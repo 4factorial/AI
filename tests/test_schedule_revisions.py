@@ -140,3 +140,36 @@ def test_extended_deadline_survives_pending_interview():
     assert deadline(Evidence.model_construct(body=body), THU).at.date() == date(
         2028, 3, 7
     )
+
+
+@pytest.mark.parametrize(
+    "update,last",
+    [
+        ("접수시간: 08:00~18:00", 5),
+        ("신청 마감: 2028-03-08\n접수시간: 08:00~18:00", 8),
+        ("신청 마감: 2028-03-08\n평일 08:00~18:00\n주말 09:00~15:00", 8),
+    ],
+)
+def test_earlier_opening_applies_on_the_original_first_day(update, last):
+    first = date(2028, 3, 1)
+    assert not select(WEEKLY, first, time(7, 59, 59), [update])
+    assert select(WEEKLY, first, time(8), [update]).ids == (71, 72)
+    assert select(WEEKLY, first, time(8, 30), [update])
+    assert select(WEEKLY, date(2028, 3, last), time(18), [update])
+    assert not select(WEEKLY, date(2028, 3, last), time(18, 0, 1), [update])
+
+
+def test_correction_does_not_use_posting_date_as_opening_date():
+    original = "접수기간: 2028-03-02~2028-03-05 매일 09:00~16:00"
+    changed = ["접수시간: 08:00~18:00"]
+    assert not select(original, date(2028, 3, 1), time(10), changed)
+    assert select(original, THU, time(8), changed)
+    assert not select(original, THU, time(8), ["접수시간: 11:00~18:00"])
+
+
+def test_split_replacement_keeps_the_gap_on_the_first_day():
+    changes = ["접수시간: 08:00~12:00, 13:00~18:00"]
+    first = date(2028, 3, 1)
+    assert select(WEEKLY, first, time(8), changes)
+    assert not select(WEEKLY, first, time(12, 30), changes)
+    assert select(WEEKLY, first, time(13), changes)
