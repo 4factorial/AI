@@ -14,6 +14,8 @@ from app.analysis.dates import (
     Point,
     Window,
     application_window,
+    weekly_bounds,
+    weekly_schedule,
     with_labelled_hours,
 )
 from app.analysis.dates import resolve as resolve_points
@@ -86,6 +88,10 @@ def _schedule(
     """Keep a daily schedule from either source, never join conflicting intervals."""
     if posted == date.min:
         return EMPTY, ""
+    try:
+        (text, attachment), week = weekly_schedule(text, attachment)
+    except ValueError:
+        return EMPTY, ""
     windows = []
     for part in (text, attachment):
         if not part:
@@ -105,6 +111,7 @@ def _schedule(
         # Even a source with only one date can supply the clock for both.
         for part in (text, attachment):
             start, end = with_labelled_hours((start, end), part)
+        start, end = weekly_bounds((start, end), week)
     except ValueError:
         return EMPTY, ""
     return (start, end), " ".join(part for _, part in windows)
@@ -162,7 +169,7 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
     # Use the closing date only to parse wall clocks. Never supply a start
     # date to the version resolver on behalf of the notice.
     clock_only = None
-    if end and not start and (until_only or revised):
+    if end and not start and not hours.weekly and (until_only or revised):
         try:
             limit = Point(end.at, False)
             for part in (text, attachment):
@@ -260,7 +267,7 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
         else:
             # A new daily clock supersedes the previous hours. The original
             # starting date still bounds eligibility, even after an extension.
-            clock = v.clock_only or clock
+            clock = None if v.hours.weekly else v.clock_only or clock
             rule = rule.revised(v.hours)
         start = v.start or (start if v.revised else None)
         end = v.end
@@ -283,14 +290,14 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
         or (start and start.at > end.at)
     ):
         raise Uncertain
-    for mark in (start, end):
-        if mark and day == mark.at.date() and (not mark.timed or query.at is None):
-            raise Uncertain
     allowed = rule.allows(day, query.at)
     if allowed is None:
         raise Uncertain
     if not allowed:
         return None
+    for mark in (start, end):
+        if mark and day == mark.at.date() and (not mark.timed or query.at is None):
+            raise Uncertain
     if clock:
         within = clock.within_hours(query.at)
         if within is None:
