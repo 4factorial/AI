@@ -12,9 +12,12 @@ from app.analysis.dates import (
     DAY_GROUP,
     HOURS_LINE,
     LABEL,
+    OTHER_FIELD,
+    OTHER_HOURS,
     clock_range,
     clock_ranges,
     schedule_line,
+    weekday_clock,
 )
 
 WEEK = "월화수목금토일"
@@ -32,8 +35,6 @@ BREAK = re.compile(BREAK_LABEL)
 BREAK_BEFORE = re.compile(rf"{CLOCK_SERIES}$")
 BREAK_SUSPENSION = re.compile(rf"{BREAK_LABEL}[:：]?{CLOCK_SERIES}접수중단")
 UNSUPPORTED = re.compile(r"공휴일|법정휴일|요일별|격주")
-OTHER_FIELD = r"(?:면접|시험|상담|문의|전화|행사|교육|수업|강의)"
-OTHER_HOURS = re.compile("^" + OTHER_FIELD)
 FIELD_BOUNDARY = re.compile(
     rf"[,/·;|–—-](?=(?:{OTHER_FIELD}|신청|접수)(?:시간|일정|일시|기간|장소|방법)[:：]?)"
 )
@@ -125,7 +126,8 @@ def availability(*sources: str) -> Availability:
                 # A separate attachment can consist solely of a restriction.
                 day_rule = DAYS.match(line)
                 explicit_day = day_rule and (
-                    day_rule["modifier"]
+                    weekday_clock(line)
+                    or day_rule["modifier"]
                     or line[day_rule.end() :].startswith(("만", "한정", "에만"))
                     or not line[day_rule.end() :].strip(")]】")
                 )

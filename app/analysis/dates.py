@@ -269,6 +269,19 @@ def _hours_value(text: str) -> str:
     return value.lstrip(")]】[:：(【")
 
 
+# Weekday and clock pairs can be the entire attachment, without an hours
+# heading. Both the clock parser and the weekday parser must recognize them.
+OTHER_FIELD = r"(?:면접|시험|상담|문의|전화|행사|교육|수업|강의)"
+OTHER_HOURS = re.compile("^" + OTHER_FIELD)
+
+
+def weekday_clock(line: str) -> str | None:
+    if not DAY_PREFIX.match(line):
+        return None
+    value = _hours_value(line)
+    return value if CLOCK.match(value) else None
+
+
 def schedule_line(raw: str) -> str:
     return LINE_PREFIX.sub("", compact(unicodedata.normalize("NFKC", raw)))
 
@@ -341,6 +354,8 @@ def _daily_range(
         marker = DAILY.match(rest)
         if marker:
             value = _hours_value(rest[marker.end() :])
+        elif weekday_value := weekday_clock(schedule_line(rest)):
+            value = weekday_value
         elif rest.startswith("(") and not end.timed and not BREAK_FIELD.match(rest):
             value = rest[1:]
         else:
@@ -358,12 +373,21 @@ def with_labelled_hours(window: Window, text: str) -> Window:
     start, end = window
     if not start or not end:
         return window
-    for line in text.splitlines():
-        line = schedule_line(line)
+    unrelated = False
+    for raw in text.splitlines():
+        line = schedule_line(raw)
         marker = HOURS_LINE.match(line)
-        if not marker:
+        if marker:
+            unrelated = False
+            value = _hours_value(line[marker.end() :])
+        elif OTHER_HOURS.match(line):
+            unrelated = True
             continue
-        value = _hours_value(line[marker.end() :])
+        else:
+            if LABEL.search(line):
+                unrelated = False
+            if unrelated or not (value := weekday_clock(line)):
+                continue
         if not CLOCK.match(value):
             raise ValueError("unclear application hours")
         start, end, tail = _with_hours(start, end, *clock_range(value, end.at.date()))

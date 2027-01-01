@@ -656,3 +656,43 @@ def test_extended_deadline_can_explicitly_replace_a_weekday_rule():
     q = "2028-03-04 17:00 기준 접수 중인 공모전"
     assert decide(old, q=q) is None
     assert decide(old, new, q=q).ids == (1, 2)
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "(월~금 09:00~16:00)",
+        "월~금 09:00~16:00",
+        "【평일 09:00~16:00】",
+        "• 월요일~금요일 (09:00~16:00)",
+    ],
+)
+@pytest.mark.parametrize("source", ["attachment", "body", "inline"])
+def test_standalone_weekday_clock_limits_both_day_and_time(note, source):
+    body = "접수기간: 2028-03-01~2028-03-05"
+    if source == "attachment":
+        row = listing(body + " 매일 09:00~16:00", attachment=note)
+    elif source == "body":
+        row = listing(note, attachment=body)
+    else:
+        row = listing(body + " " + note)
+    assert decide(row, at=time(10))
+    assert decide(row, at=time(20)) is None
+    assert decide(row, q="2028-03-04 10:00 기준 접수 중인 공모전") is None
+
+
+def test_separate_interview_weekday_schedule_is_not_an_application_limit():
+    row = listing(
+        "신청기간: 2028-03-01~2028-03-05",
+        attachment="면접시간 안내\n(월~금 09:00~16:00)",
+    )
+    assert decide(row, q="2028-03-04 10:00 기준 접수 중인 공모전")
+
+
+def test_conflicting_weekday_hours_do_not_override_body():
+    row = listing(
+        "신청기간: 2028-03-01~2028-03-05 매일 09:00~16:00",
+        attachment="(월~금 11:00~18:00)",
+    )
+    with pytest.raises(Uncertain):
+        decide(row, at=time(10))
