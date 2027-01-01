@@ -21,14 +21,14 @@ _MOBILE = rf"""
 """
 _EMAIL = r"(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"
 _NATIONAL_ID = rf"\d{{6}}{_GAP}[1-8]\d{{6}}"
-CONTACT = re.compile(rf"{_EMAIL}|(?<!\d)(?:{_MOBILE}|{_NATIONAL_ID})(?!\d)", re.VERBOSE)
+_CONTACT = rf"{_EMAIL}|(?<!\d)(?:{_MOBILE}|{_NATIONAL_ID})(?!\d)"
 
 # Four-digit entry year, followed by six digits. Support a separator after
 # the year and one optional split within the suffix, not an arbitrary run
 # of numbers spanning a date, time and another field.
 _SEP = rf"(?:{_SPACE}*[.-]{_SPACE}*|{_SPACE}+)"
 _SUFFIX = "|".join([r"\d{6}"] + [rf"\d{{{n}}}{_SEP}\d{{{6 - n}}}" for n in range(1, 6)])
-_STUDENT = re.compile(rf"(?<!\d)20\d{{2}}(?:{_SEP})?(?:{_SUFFIX})(?!\d)")
+_STUDENT = rf"(?<!\d)20\d{{2}}(?:{_SEP})?(?:{_SUFFIX})(?!\d)"
 _PUBLIC_ID = re.compile(
     r"(?:공지(?:사항)?\s*(?:번호|ID)|[?&]seq)\s*[:=#]?\s*$", re.IGNORECASE
 )
@@ -40,9 +40,7 @@ _HOUR = re.compile(r"\s*(?:시(?=$|[\s.,!?)\x22\x27\]}]|까지|부터|에|\d)|:[
 _TIMESTAMP = re.compile(
     r"20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])"
 )
-_PRIVATE = re.compile(
-    rf"(?:{CONTACT.pattern})|(?P<student>{_STUDENT.pattern})", re.VERBOSE
-)
+_PRIVATE = re.compile(rf"(?:{_CONTACT})|(?P<student>{_STUDENT})", re.VERBOSE)
 
 
 def mask_text(text: str) -> str:

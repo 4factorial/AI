@@ -4,7 +4,7 @@ import re
 import unicodedata
 
 from app.analysis.dates import EMPTY, application_window, compact
-from app.privacy import CONTACT
+from app.privacy import mask_text
 from app.schemas import NoticeAnalysis, NoticeText
 
 CATEGORIES = (
@@ -147,9 +147,9 @@ def fields(text: str) -> dict[str, str]:
         # anywhere in this source over the first generic heading.
         if key == "target" and compact(m[0]) == "대상":
             if generic_target is None and not PRIZE_ROW.match(compact(value)):
-                generic_target = CONTACT.sub("[비공개]", value)
+                generic_target = mask_text(value)
             continue
-        output[key] = CONTACT.sub("[비공개]", value)
+        output[key] = mask_text(value)
     if generic_target and "target" not in output:
         output["target"] = generic_target
     return output
