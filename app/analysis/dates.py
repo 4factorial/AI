@@ -122,8 +122,13 @@ NEXT_SECTION = re.compile(
     r"(?:일시|일자|일|시간|시각)?(?=[:：]|\d)"
     r"|신청방법|접수방법|제출처|신청양식|제출양식|문의|장소|유의사항|담당교수|강의실)"
 )
-ENDPOINT_FIELD = re.compile(
-    FIELD_PREFIX + r"(?:시작|개시|종료|끝)(?:일시|일자|일|날짜|시각|시간)?(?=[:：]|\d)"
+# An unqualified bound belongs to its own schedule, not the next one.
+REPEATED_BOUND = re.compile(
+    r"[-–—•▪●○▶■(\[]?(?<![가-힣])(?P<which>시작|개시|종료|끝)"
+    r"(?:일시|일자|일|날짜|시각|시간)?(?:[:：]|(?=\d))"
+)
+OTHER_SCHEDULE = re.compile(
+    r"(?:수업|교육|수학|강의|시험|행사|면접)(?:시작|종료|기간|일정)|개강|종강"
 )
 EXTENSION = re.compile(
     r"^(?:까지)?[,./※]*(?:[(\[])?(?:기한|기간|마감일)?(?:연장(?:후|기한|마감)?[:：]?|"
@@ -132,10 +137,10 @@ EXTENSION = re.compile(
 
 
 def _next_section(tail: str) -> bool:
-    if ADMIN_SCHEDULE.match(tail):
+    if ADMIN_SCHEDULE.match(tail) or LABEL.match(
+        re.sub(FIELD_PREFIX, "", tail, count=1)
+    ):
         return True
-    if ENDPOINT_FIELD.match(tail):
-        return False
     if NEXT_SECTION.match(tail):
         return True
     field = FIELD.match(tail)
@@ -164,8 +169,6 @@ def _check_closing_tail(tail: str) -> None:
     """Do not select a date if its own field still offers alternatives."""
     if _next_section(tail):
         return
-    if ENDPOINT_FIELD.match(tail):
-        raise ValueError("additional schedule endpoint")
     # Check the entire qualifying note, stopping before another field.
     note = re.match(r"^(?:까지)?[.,/·;:※]*[(\[]([^()\[\]]*)", tail)
     if note and re.search(
@@ -296,6 +299,44 @@ def resolve(points: set[Point]) -> Point | None:
     return next(iter(timed or points))
 
 
+def merge_bound(expected: Point, value: str) -> Point:
+    """A matching label may add a clock, but cannot replace a known date/time."""
+    if CLOCK.match(value) or SHORT_DAY.match(value):
+        actual, tail = point(value, expected.at.date(), Point(expected.at, True))
+        _check_closing_tail(_skip_date_notes(tail))
+    else:
+        _, actual = parse_window("마감", value, expected.at.date(), strict=True)
+    if actual is None:
+        raise ValueError("missing repeated endpoint")
+    merged = resolve({expected, actual})
+    assert merged is not None
+    return merged
+
+
+def _application_field(label: str, value: str, posted: date, strict: bool) -> Window:
+    if not strict:
+        return parse_window(label, value, posted)
+    other = OTHER_SCHEDULE.search(value)
+    if other:
+        value = value[: other.start()].rstrip("-–—•▪●○▶■([")
+    fields = list(REPEATED_BOUND.finditer(value))
+    if not fields:
+        return parse_window(label, value, posted, strict=True)
+    start, end = parse_window(label, value[: fields[0].start()], posted, strict=True)
+    for i, field in enumerate(fields):
+        stop = fields[i + 1].start() if i + 1 < len(fields) else len(value)
+        detail = value[field.end() : stop]
+        if field["which"] in ("시작", "개시"):
+            if start is None:
+                raise ValueError("missing opening date")
+            start = merge_bound(start, detail)
+        else:
+            if end is None:
+                raise ValueError("missing closing date")
+            end = merge_bound(end, detail)
+    return start, end
+
+
 def application_window(
     text: str, posted: date, *, course_registration: bool = False, strict: bool = False
 ) -> Window | None:
@@ -311,7 +352,7 @@ def application_window(
                 r"수강(?:[(]장바구니[)])?$", before
             ):
                 continue
-            start, end = parse_window(
+            start, end = _application_field(
                 m[0], s[m.end() : m.end() + 100], posted, strict=strict
             )
             if start:

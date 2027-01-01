@@ -6,8 +6,16 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from fractions import Fraction
 
-from app.analysis.dates import KST, Point, Window, application_window, parse_window
+from app.analysis.dates import (
+    KST,
+    Point,
+    Window,
+    application_window,
+    merge_bound,
+    parse_window,
+)
 from app.analysis.dates import compact as date_text
+from app.analysis.dates import resolve as resolve_point
 from app.retrieval.store import Evidence
 
 type Value = int | str | bool
@@ -38,49 +46,58 @@ def window(hit: Evidence, today: date) -> Window:
 
 # Split explicit date headings before parsing the course range. Unlike an
 # unrelated field, a repeated start/end must agree with the range itself.
-COURSE_BOUND = re.compile(
+SCHEDULE_FIELD = re.compile(
     r"[-–—•▪●○▶■(\[]?(?:(?P<subject>수업|교육|강의|수학|신청|지원|접수|제출|등록|모집)|(?<![가-힣]))"
-    r"(?P<which>시작|개강|개시|종료|종강|끝)(?:일시|일자|일|날짜|시각|시간)?(?:[:：]|(?=\d))"
+    r"(?P<which>기간|시작|개강|개시|종료|종강|끝)(?:일시|일자|일|날짜|시각|시간)?(?:[:：]|(?=\d))"
 )
 
 
 def course(hit: Evidence, today: date) -> tuple[Point, Point]:
     # Course dates and application dates are independent fields.
-    rows = set()
+    starts, ends = set(), set()
     text = date_text(hit.body)
     # Course notices can append a teaching-day count after the weekday.
     # Require a numbered field next, so a bare "/ 15일" stays ambiguous.
     text = re.sub(
         r"(?<=[월화수목금토일]\))/\d{1,3}일(?=\d{1,2}[.)][가-힣]+:)", "", text
     )
-    fields = list(COURSE_BOUND.finditer(text))
+    fields = list(SCHEDULE_FIELD.finditer(text))
+    repeated = []
+    in_course = False
     try:
-        for m in re.finditer(
-            r"(?:수업|강의|수학|교육)기간[:：]?(?=20\d{2}[./년-])", text
-        ):
-            section = COURSE_BOUND.search(text, m.end())
-            stop = min(m.end() + 100, section.start() if section else len(text))
-            start, end = parse_window("기간", text[m.end() : stop], today, strict=True)
+        for i, field in enumerate(fields):
+            if field["subject"]:
+                in_course = field["subject"] in ("수업", "교육", "강의", "수학")
+            elif field["which"] == "기간":
+                in_course = (
+                    False  # A bare period may belong to registration or payment.
+                )
+            elif field["which"] in ("개강", "종강"):
+                in_course = True
+            if not in_course:
+                continue
+            stop = fields[i + 1].start() if i + 1 < len(fields) else len(text)
+            value = text[field.end() : min(stop, field.end() + 100)]
+            if field["which"] != "기간":
+                repeated.append((field["which"], value))
+                continue
+            if not re.match(r"20\d{2}[./년-]", value):
+                continue
+            start, end = parse_window("기간", value, today, strict=True)
             if not start or not end:
                 raise Uncertain
-            rows.add((start, end))
-        if len(rows) != 1:
+            starts.add(start)
+            ends.add(end)
+        start, end = resolve_point(starts), resolve_point(ends)
+        if not start or not end:
             raise Uncertain
-        start, end = rows.pop()
-        for i, field in enumerate(fields):
-            if field["subject"] in ("신청", "접수", "지원", "제출", "등록", "모집"):
-                continue
-            expected = start if field["which"] in ("시작", "개강", "개시") else end
-            value = text[
-                field.end() : fields[i + 1].start() if i + 1 < len(fields) else None
-            ]
-            _, actual = parse_window(
-                "마감", value[:100], expected.at.date(), strict=True
-            )
-            if not actual or actual.at.date() != expected.at.date():
-                raise Uncertain
-            if actual.timed and (not expected.timed or actual.at != expected.at):
-                raise Uncertain
+        for which, value in repeated:
+            if which in ("시작", "개강", "개시"):
+                start = merge_bound(start, value)
+            else:
+                end = merge_bound(end, value)
+        if start.timed and end.timed and start.at > end.at:
+            raise Uncertain
         return start, end
     except ValueError as exc:
         raise Uncertain from exc
