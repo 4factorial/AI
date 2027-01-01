@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field, HttpUrl, SecretStr, field_validator
+from pydantic import Field, HttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 type AnswerMode = Literal[
@@ -29,7 +29,10 @@ type QueryMode = Literal[
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env", env_ignore_empty=True, extra="ignore"
+        env_file=".env",
+        env_ignore_empty=True,
+        extra="ignore",
+        hide_input_in_errors=True,
     )
 
     ai_api_key: SecretStr | None = Field(default=None, min_length=1)
@@ -49,11 +52,38 @@ class Settings(BaseSettings):
     evidence_recovery: RecoveryMode = "off"
 
     answer_mode: AnswerMode = "off"
+    llm_provider: Literal["ollama", "openrouter"] = "ollama"
+    openrouter_api_key: SecretStr | None = Field(default=None, repr=False)
+    openrouter_model: str = Field(
+        default="google/gemma-4-26b-a4b-it",
+        pattern=r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+(?::[a-zA-Z0-9._-]+)?$",
+        max_length=160,
+    )
+    openrouter_max_retries: int = Field(default=1, ge=0, le=2)
+    openrouter_concurrency: int = Field(default=2, ge=1, le=16)
+    openrouter_input_usd_per_million: float | None = Field(default=None, ge=0, le=1e6)
+    openrouter_output_usd_per_million: float | None = Field(default=None, ge=0, le=1e6)
+
     ollama_url: HttpUrl = HttpUrl("http://127.0.0.1:11434")
     ollama_model: str = Field(
         default="gemma4:26b", pattern=r"^[a-zA-Z0-9._-]+(?::[a-zA-Z0-9._-]+)?$"
     )
     answer_timeout_seconds: float = Field(default=8.0, gt=0, le=120)
+
+    @model_validator(mode="after")
+    def external_settings(self) -> Self:
+        if self.llm_provider == "openrouter" and self.answer_mode != "off":
+            secret = self.openrouter_api_key
+            key = secret.get_secret_value() if secret else ""
+            if not key or not key.isascii() or not key.isprintable() or " " in key:
+                raise ValueError("Set OPENROUTER_API_KEY to a valid bearer token")
+            if secret == self.ai_api_key:
+                raise ValueError("Use separate credentials for BE and OpenRouter")
+            if (self.openrouter_input_usd_per_million is None) != (
+                self.openrouter_output_usd_per_million is None
+            ):
+                raise ValueError("Set both OpenRouter token prices or neither")
+        return self
 
     @field_validator("ollama_url")
     @classmethod

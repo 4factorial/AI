@@ -2,40 +2,18 @@
 
 import asyncio
 import json
-from dataclasses import dataclass
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import ValidationError
 
 from app.config import Settings
-
-
-class GenerationError(Exception):
-    """Unexpected model response."""
-
-
-class Unavailable(Exception):
-    """Local model server unreachable or not ready."""
-
-
-class Message(BaseModel):
-    content: str = Field(max_length=12000)
-
-
-class Completion(BaseModel):
-    model_config = ConfigDict(strict=True)
-    done: bool
-    done_reason: str
-    message: Message
-    prompt_eval_count: int = Field(ge=0)
-    eval_count: int = Field(ge=0)
-
-
-@dataclass(frozen=True)
-class Request:
-    system: str
-    prompt: str
-    schema: dict | None
+from app.generation.provider import (
+    Completion,
+    GenerationError,
+    Request,
+    Unavailable,
+    record_usage,
+)
 
 
 class Ollama:
@@ -78,4 +56,5 @@ class Ollama:
             raise GenerationError from None
         if not result.done or result.done_reason != "stop":
             raise GenerationError
+        record_usage("ollama", result, 0.0, "local_api")
         return result

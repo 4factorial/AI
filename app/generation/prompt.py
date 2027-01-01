@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from app.analysis.notice import CONTACT
 from app.config import AnswerMode
 from app.generation.coverage import CHECKS, needs_explanation
-from app.generation.ollama import Request
+from app.generation.provider import Request
 from app.reasoning.engine import ReasonRequest, ReasonResult
 from app.retrieval.store import Evidence
 
