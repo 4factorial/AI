@@ -77,6 +77,7 @@ class Version:
     invalid: bool
     until_only: bool
     hours: Availability
+    clock_only: Point | None
 
 
 def _schedule(
@@ -157,6 +158,19 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         )
         and not re.search(r"신청예정|접수예정|개시예정|부터접수|부터신청", period)
     )
+    # An explicit invitation with no start date can still have daily hours.
+    # Use the closing date only to parse wall clocks. Never supply a start
+    # date to the version resolver on behalf of the notice.
+    clock_only = None
+    if end and not start and (until_only or revised):
+        try:
+            limit = Point(end.at, False)
+            for part in (text, attachment):
+                limit, end = with_labelled_hours((limit, end), part)
+            if limit.daily_close is not None:
+                clock_only = limit
+        except ValueError:
+            end = None
     invalid = (
         posted == date.min
         or bool(pending_change)
@@ -183,6 +197,7 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         invalid,
         until_only,
         hours,
+        clock_only,
     )
 
 
@@ -239,7 +254,7 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
         if not v.revised or v.start:
             restrictions.clear()
             until_only = v.until_only
-        restrictions.append(v.hours)
+        restrictions.append((v.hours, v.clock_only))
         start = v.start or (start if v.revised else None)
         end = v.end
         campus = v.campus if v.campus is not None or not v.revised else campus
@@ -264,7 +279,13 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
     for mark in (start, end):
         if mark and day == mark.at.date() and (not mark.timed or query.at is None):
             raise Uncertain
-    for rule in restrictions:
+    for rule, clock in restrictions:
+        if clock is not None:
+            within = clock.within_hours(query.at)
+            if within is None:
+                raise Uncertain
+            if not within:
+                return None
         allowed = rule.allows(day, query.at)
         if allowed is None:
             raise Uncertain

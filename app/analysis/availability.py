@@ -7,25 +7,30 @@ from datetime import date, time
 from app.analysis.dates import (
     BREAK_LABEL,
     CLOCK,
-    CLOCK_SPAN,
+    CLOCK_SERIES,
     DAILY,
     DAY_GROUP,
     HOURS_LINE,
     LABEL,
     clock_range,
+    clock_ranges,
     schedule_line,
 )
 
 WEEK = "월화수목금토일"
 ALL_DAYS = frozenset(range(7))
-DAYS = re.compile(rf"(?P<days>{DAY_GROUP})(?P<modifier>은?제외|휴무|불가|미운영|포함)?")
+DAYS = re.compile(
+    rf"(?P<days>{DAY_GROUP})(?:에는|은|는|에|을|를)?[:：]?"
+    r"(?P<modifier>포함|제외|휴무|휴관|휴업|미운영|쉽니다|쉬는날|"
+    r"(?:신청|접수|운영)?(?:불가|중단|하지않|하지못|안함))?"
+)
 # Weekdays in date annotations describe the date, not the admission policy.
 DATE_NOTE = re.compile(
     r"\d{1,2}(?:월|[./-])\d{1,2}(?:일|\.)?\([월화수목금토일](?:요일)?\)"
 )
 BREAK = re.compile(BREAK_LABEL)
-BREAK_BEFORE = re.compile(rf"{CLOCK_SPAN}$")
-BREAK_SUSPENSION = re.compile(rf"{BREAK_LABEL}[:：]?{CLOCK_SPAN}접수중단")
+BREAK_BEFORE = re.compile(rf"{CLOCK_SERIES}$")
+BREAK_SUSPENSION = re.compile(rf"{BREAK_LABEL}[:：]?{CLOCK_SERIES}접수중단")
 UNSUPPORTED = re.compile(r"공휴일|법정휴일|요일별|격주")
 OTHER_HOURS = re.compile(r"^(?:면접|시험|상담|문의|전화|행사|교육|수업|강의)")
 
@@ -59,11 +64,9 @@ def _days(value: str) -> frozenset[int]:
     return frozenset(days)
 
 
-def _break_interval(line: str, marker: re.Match[str]) -> tuple[time, time]:
+def _break_intervals(line: str, marker: re.Match[str]) -> tuple[tuple[time, time], ...]:
     after = line[marker.end() :].lstrip(":：([")
-    if CLOCK.match(after):
-        start, end, _ = clock_range(after, date.min)
-    else:
+    if not CLOCK.match(after):
         before = line[: marker.start()]
         # Require the interval immediately before the break label, not the
         # application's own hours followed by "(점심시간 제외)".
@@ -71,10 +74,13 @@ def _break_interval(line: str, marker: re.Match[str]) -> tuple[time, time]:
         match = BREAK_BEFORE.search(left)
         if not match:
             raise ValueError("unspecified break")
-        start, end, _ = clock_range(match[0], date.min)
-    if start >= end:
-        raise ValueError("invalid break")
-    return start, end
+        after = match[0]
+    slots, tail = clock_ranges(date.min, *clock_range(after, date.min))
+    if any(a >= b for a, b in slots) or CLOCK.search(
+        re.split(rf"[)\]]|{BREAK_LABEL}", tail, maxsplit=1)[0]
+    ):
+        raise ValueError("ambiguous break")
+    return slots
 
 
 def availability(*sources: str) -> Availability:
@@ -95,14 +101,14 @@ def availability(*sources: str) -> Availability:
                 unrelated = True
                 continue
             elif not active:
-                # A separate attachment may contain only an exception note.
-                if unrelated or not (
-                    BREAK.match(line)
-                    or (
-                        raw.lstrip().startswith(("(", "[", "（", "【"))
-                        and DAYS.match(line)
-                    )
-                ):
+                # A separate attachment can consist solely of a restriction.
+                day_rule = DAYS.match(line)
+                explicit_day = day_rule and (
+                    day_rule["modifier"]
+                    or line[day_rule.end() :].startswith(("만", "한정", "에만"))
+                    or raw.lstrip().startswith(("(", "[", "（", "【"))
+                )
+                if unrelated or not (BREAK.match(line) or explicit_day):
                     continue
                 active = True
             elif not (
@@ -112,14 +118,20 @@ def availability(*sources: str) -> Availability:
                 continue
             if UNSUPPORTED.search(line):
                 return Availability(unknown=True)
-            for match in DAYS.finditer(DATE_NOTE.sub("", line)):
+            day_text = DATE_NOTE.sub("", line)
+            for match in DAYS.finditer(day_text):
                 if match["modifier"] == "포함":
                     continue
+                if not match["modifier"] and re.match(
+                    r"(?:접수|신청|운영)?(?:안|불|제한|하지|없|취소|쉬|휴|중단)",
+                    day_text[match.end() :],
+                ):
+                    return Availability(unknown=True)
                 allowed = _days(match["days"])
                 days &= ALL_DAYS - allowed if match["modifier"] else allowed
             for note in BREAK.finditer(line):
                 try:
-                    pauses.add(_break_interval(line, note))
+                    pauses.update(_break_intervals(line, note))
                 except ValueError:
                     return Availability(unknown=True)
     return Availability(days, frozenset(pauses), not days)
