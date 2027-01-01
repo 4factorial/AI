@@ -193,6 +193,15 @@ class Period:
     qualifiers: frozenset[str]
 
 
+def _reference_start(left: str) -> bool:
+    # "15:30부터" starts a countdown. In "15:30 기준 신청 시작부터"
+    # the explicit event after the timestamp supplies the start instead.
+    if left.endswith(("오늘", "지금", "현재")):
+        return True
+    stamp = STAMP.search(left)
+    return stamp is not None and left[stamp.end() :] in ("", "기준", "기준으로", "시점")
+
+
 def period_query(q: str) -> Period | None:
     """Share interval semantics between day calculation and answer rendering."""
     qualifiers = frozenset(
@@ -209,9 +218,7 @@ def period_query(q: str) -> Period | None:
     pair = bounds or between
     if pair:
         left, right = pair.groups()
-        if not qualifiers and (
-            left.endswith(("오늘", "지금", "현재")) or STAMP.search(left)
-        ):
+        if not qualifiers and _reference_start(left):
             return None
         return Period(text, (left, right), bool(bounds), qualifiers)
     if "기간" in text and not (
@@ -221,15 +228,14 @@ def period_query(q: str) -> Period | None:
     return None
 
 
-def _period_days(q: str, hit: Evidence, today: date) -> int | None:
-    period = period_query(q)
-    if period is None:
-        return None
+def _period_value(
+    period: Period, q: str, hit: Evidence, today: date
+) -> tuple[int, str]:
     qualifiers = period.qualifiers
     excluded = 0
     if period.endpoints:
         left, right = period.endpoints
-        if left.endswith(("오늘", "지금", "현재")):
+        if _reference_start(left):
             start = Point(datetime.combine(today, time(), tzinfo=KST), False)
         else:
             start = _endpoint(left, hit, today)
@@ -242,10 +248,29 @@ def _period_days(q: str, hit: Evidence, today: date) -> int | None:
         raise Uncertain
     if start.timed and end.timed and end.at < start.at:
         raise Uncertain
+    if "몇분" in q or "몇시간" in q:
+        if (
+            qualifiers
+            or excluded
+            or not start.timed
+            or not end.timed
+            or start.daily_close is not None
+            or end.daily_close is not None
+        ):
+            raise Uncertain
+        return _elapsed(q, start.at, end.at)
     # Count relative to the named dates, honoring explicit inclusion first.
     if "제외" in qualifiers or (not qualifiers and not include_default):
         excluded = 2
-    return max(0, (end.at.date() - start.at.date()).days + 1 - excluded)
+    return max(0, (end.at.date() - start.at.date()).days + 1 - excluded), "일"
+
+
+def _elapsed(q: str, start: datetime, end: datetime) -> tuple[int, str]:
+    seconds = (end - start) // timedelta(seconds=1)
+    size, unit = (3600, "시간") if "몇시간" in q and "몇분" not in q else (60, "분")
+    if seconds % size:
+        raise Uncertain
+    return seconds // size, unit
 
 
 def temporal(
@@ -260,23 +285,15 @@ def temporal(
         "차이|지각|초과한시간|얼마나남|남은시간", q
     )
     if re.search("며칠|몇일|몇분|몇시간", q) or difference:
-        days = _period_days(q, hit, today)
-        if days is not None:
-            if "몇분" in q or "몇시간" in q:
-                raise Uncertain
-            return days, "일"
+        period = period_query(q)
+        if period is not None:
+            return _period_value(period, q, hit, today)
         point = _endpoint(q, hit, today)
         if re.search("며칠|몇일", q):
             return (point.at.date() - today).days, "일"
         if not point.timed or at is None:
             raise Uncertain
-        seconds = (point.at - datetime.combine(today, at, tzinfo=KST)) // timedelta(
-            seconds=1
-        )
-        size, unit = (3600, "시간") if "몇시간" in q else (60, "분")
-        if seconds % size:
-            raise Uncertain
-        return seconds // size, unit
+        return _elapsed(q, datetime.combine(today, at, tzinfo=KST), point.at)
     if (
         re.search("어제|내일|모레|이번주|다음주|지난주|오늘마감", q)
         and "마감" in q
