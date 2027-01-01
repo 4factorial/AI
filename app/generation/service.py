@@ -13,6 +13,7 @@ from app.generation.coverage import CHECKS, needs_explanation, slots_cover
 from app.generation.ollama import GenerationError, Ollama, Unavailable
 from app.generation.prompt import build
 from app.reasoning.engine import QUOTED, ReasonRequest, ReasonResult
+from app.reasoning.facts import compact, period_query
 from app.reasoning.scope import scoped
 from app.reasoning.service import reason, resolve, supplement, targets
 from app.retrieval.conditions import check, extract
@@ -120,13 +121,7 @@ def render(req: ReasonRequest, result: ReasonResult) -> RagResult | None:
     elif (
         isinstance(value, int)
         and result.operation == "date"
-        and (
-            value < 0
-            or re.search(
-                r"남았|남은|남아|시한|지각|(?:오늘|지금|현재)\s*부터.+까지", question
-            )
-            or ("까지" in question and not re.search("부터|기간|일수|사이", question))
-        )
+        and (unit != "일" or period_query(compact(question)) is None)
     ):
         text = f"{display(abs(value), unit)} " + (
             "지났습니다." if value < 0 else "남았습니다."

@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from fractions import Fraction
 
@@ -181,37 +182,57 @@ def _endpoint(
     return point
 
 
-def _period_days(q: str, hit: Evidence, today: date) -> int | None:
-    # Each side may refer to a different schedule. Only an omitted subject
-    # inherits the left side's schedule ("수업 시작부터 종료까지").
-    qualifiers = set(re.findall(r"양끝(?:날짜|날)?(?:을|은|도|를)?(제외|포함)", q))
+@dataclass(frozen=True)
+class Period:
+    text: str
+    endpoints: tuple[str, str] | None
+    bounds: bool
+    qualifiers: frozenset[str]
+
+
+def period_query(q: str) -> Period | None:
+    """Share interval semantics between day calculation and answer rendering."""
+    qualifiers = frozenset(
+        re.findall(r"양끝(?:날짜|날)?(?:을|은|도|를)?(제외|포함)", q)
+    )
     if len(qualifiers) > 1:
         raise Uncertain
     text = re.sub(r"양끝(?:날짜|날)?(?:을|은|도|를)?(?:제외|포함)?", "", q)
-    excluded = 0
-    include_default = True
     bounds = re.search(r"(.+?)(?:부터|[~∼])(.+?)까지", text)
     between = re.search(
         r"(.+?(?:마감|기한|종강|종료|시작|개강)(?:일|날짜)?(?:다음날)?)(?:과|와)(.+?)사이",
         text,
     )
-    if bounds or between:
-        left, right = (bounds or between).groups()
+    pair = bounds or between
+    if pair:
+        left, right = pair.groups()
+        if left.endswith(("오늘", "지금", "현재")) and not qualifiers:
+            return None
+        return Period(text, (left, right), bool(bounds), qualifiers)
+    if "기간" in text and not (
+        OPENING.search(text) or CLOSING.search(text) or "까지" in text
+    ):
+        return Period(text, None, True, qualifiers)
+    return None
+
+
+def _period_days(q: str, hit: Evidence, today: date) -> int | None:
+    period = period_query(q)
+    if period is None:
+        return None
+    qualifiers = period.qualifiers
+    excluded = 0
+    if period.endpoints:
+        left, right = period.endpoints
         if left.endswith(("오늘", "지금", "현재")):
-            if not qualifiers:
-                return None  # Plain countdown uses the caller's date/time.
             start = Point(datetime.combine(today, time(), tzinfo=KST), False)
         else:
             start = _endpoint(left, hit, today)
         end = _endpoint(right, hit, today, default_course=_is_course(left))
         excluded = int("다음날" in left) + int("전날" in right)
-        include_default = bool(bounds) or excluded > 0
-    elif "기간" in text and not (
-        OPENING.search(text) or CLOSING.search(text) or "까지" in text
-    ):
-        start, end = (course if _is_course(text) else window)(hit, today)
     else:
-        return None
+        start, end = (course if _is_course(period.text) else window)(hit, today)
+    include_default = period.bounds or excluded > 0
     if not start or not end or end.at.date() < start.at.date():
         raise Uncertain
     if start.timed and end.timed and end.at < start.at:
