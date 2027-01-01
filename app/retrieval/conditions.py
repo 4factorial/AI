@@ -189,6 +189,11 @@ def check(
             start, end = application_window(body, today) or (None, None)
             if (start and start.at.date() > today) or (end and end.at.date() < today):
                 checks["open"] = False
-            elif start and end and start.at.date() < today < end.at.date():
+            elif (
+                start
+                and end
+                and start.daily_close is None
+                and start.at.date() < today < end.at.date()
+            ):
                 checks["open"] = True
     return checks

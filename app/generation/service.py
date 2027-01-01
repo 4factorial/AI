@@ -7,6 +7,7 @@ from datetime import date, datetime
 
 from pydantic import Field, StrictInt, ValidationError
 
+from app.analysis.dates import KST
 from app.analysis.notice import analyze_notice, fields
 from app.config import AnswerMode, Settings
 from app.generation.coverage import CHECKS, needs_explanation, slots_cover
@@ -15,6 +16,7 @@ from app.generation.provider import GenerationError, LLMProvider, Unavailable
 from app.privacy import mask_text
 from app.reasoning.engine import QUOTED, ReasonRequest, ReasonResult
 from app.reasoning.facts import compact, period_query
+from app.reasoning.open_list import answer_list
 from app.reasoning.scope import scoped
 from app.reasoning.service import reason, resolve, supplement, targets
 from app.retrieval.conditions import check, extract
@@ -316,8 +318,18 @@ class AnswerService:
     async def answer(
         self, question: str, today: date, board: Board | None = None
     ) -> RagResult:
-        req = ReasonRequest(question=question, today=today, board=board)
+        now = datetime.now(KST)
+        req = ReasonRequest(
+            question=question,
+            today=today,
+            board=board,
+            at=now.time().replace(microsecond=0) if today == now.date() else None,
+        )
         async with asyncio.timeout(self.settings.answer_timeout_seconds):
+            if self.settings.answer_mode == "hybrid":
+                listing = await answer_list(self.retriever, req)
+                if listing is not None:
+                    return listing
             result = await self.gather(req)
             outcome = await generate(req, result, self.settings.answer_mode, self.model)
             return outcome.result

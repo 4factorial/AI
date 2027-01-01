@@ -23,9 +23,11 @@ uv run --locked uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-access-lo
 
 BE의 `AI_BASE_URL`에 `http://127.0.0.1:8001/v1`처럼 `/v1`까지 지정한다. `POST /v1/answer`는 대화방에서 선택한 `board`(`general` 또는 `academic`)를 답변 서비스에 전달한다. 전체 공지는 생략하거나 `null`을 보낸다. 기본값 `ANSWER_MODE=off`에서는 답변 서비스를 주입하지 않으면 503을 반환한다. 로컬 DB와 Ollama를 준비한 뒤 `ANSWER_MODE=hybrid`로 검색·계산·생성을 연결할 수 있다. [요청과 응답 예시](docs/api.md#답변)를 참고한다.
 
+모집 중인 공지를 찾는 질문은 [개방형 목록 검색과 한국 시각 판정](docs/open-list.md)을 참고한다.
+
 ### 로컬 Qwen3 임베딩
 
-기본 서버를 중지하고 키를 설정한 터미널에서 실행한다. 모델을 이미 캐시했다면 다운로드 명령은 생략한다. 첫 요청 때 모델을 메모리에 올리고 이후 요청에서 재사용한다.
+기본 서버를 중지하고 키를 설정한 터미널에서 실행한다. 모델을 이미 캐시했다면 다운로드 명령은 생략한다. 서버를 시작할 때 모델을 메모리에 올리고 이후 요청에서 재사용한다. 모델이 없으면 서버가 시작되지 않는다.
 
 ```sh
 uv sync --locked --group local
@@ -34,6 +36,18 @@ LOCAL_EMBEDDINGS=true uv run --locked --group local uvicorn app.main:app --host 
 ```
 
 `.env.example`을 참고한다. `EMBEDDING_DEVICE`는 auto, mps, cuda, cpu 중 하나를 선택한다. 기본 설치에서는 로컬 모델 의존성을 제외한다.
+
+## Docker와 Railway
+
+`Dockerfile`은 Qwen3 임베딩과 BGE 재정렬 모델, 형태소 분석기를 포함한 CPU용 이미지를 만든다. 리눅스에서는 `uv.lock`이 CPU용 torch를 설치한다. 리눅스 GPU 서버에서 실행하려면 `pyproject.toml`의 `tool.uv.sources`를 바꾼다.
+
+```sh
+docker build -t kau-ai .
+docker run --rm -p 127.0.0.1:8001:8001 -e AI_API_KEY \
+  -e LOCAL_EMBEDDINGS=true -e EMBEDDING_DEVICE=cpu -e RERANKER_MODE=adaptive kau-ai
+```
+
+Railway는 루트의 `Dockerfile`로 빌드한다. 환경변수는 [.env.example](.env.example)을 참고해 서비스의 Variables에 설정한다. 모델을 모두 불러온 뒤 요청을 받으므로 Healthcheck Path를 `/health`로 지정하면 준비되기 전에는 이전 배포가 계속 응답한다.
 
 ## 데이터베이스
 

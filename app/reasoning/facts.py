@@ -71,6 +71,9 @@ def status(hit: Evidence, today: date, at: time | None) -> str:
         raise Uncertain
     if any(p.at.date() == today and (not p.timed or at is None) for p in (start, end)):
         raise Uncertain
+    if not start.within_hours(at):
+        # Off-hours do not mean the whole application period has expired.
+        raise Uncertain
     return "open"
 
 
