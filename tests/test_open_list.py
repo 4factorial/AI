@@ -594,3 +594,65 @@ def test_standalone_closure_in_attachment():
     )
     assert decide(row, at=time(10))
     assert decide(row, q="2028-03-04 11:00 기준 접수 중인 공모전") is None
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        "신청기간: ~ 2028-03-05\n신청방법: 홈페이지 접수\n접수시간: 09:00~16:00",
+        "접수기간: 2028-03-01~2028-03-05 매일 09:00~16:00",
+    ],
+)
+def test_revised_hours_replace_the_old_clock_and_survive_later_extensions(original):
+    original_row = listing(original)
+    extension = listing(
+        "신청 마감: 2028-03-08\n접수시간: 10:00~18:00",
+        n=2,
+        title="[연장] 교내 별빛 공모전",
+        posted="2028-03-02",
+    )
+    later = listing(
+        "신청 마감: 2028-03-09 18:00",
+        n=3,
+        title="[연장] 교내 별빛 공모전",
+        posted="2028-03-07",
+    )
+
+    def at(day, clock):
+        return decide(
+            original_row,
+            extension,
+            later,
+            q=f"2028-03-0{day} {clock} 기준 접수 중인 공모전",
+        )
+
+    assert at(6, "09:30") is None
+    assert at(6, "17:00").ids == (1, 2)
+    assert at(6, "18:01") is None
+    assert at(8, "17:00").ids == (1, 2, 3)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    ["면접시간 14:00~15:00", "시험 일시: 토요일 14:00~15:00", "상담시간: 14:00~15:00"],
+)
+def test_lunch_does_not_consume_another_appointments_hours(extra):
+    row = listing(
+        "신청기간: 2028-03-01~2028-03-05 매일 09:00~16:00\n점심시간 12:00~13:00 제외 / "
+        + extra
+    )
+    assert decide(row, at=time(12, 30)) is None
+    assert decide(row, at=time(14, 30))
+
+
+def test_extended_deadline_can_explicitly_replace_a_weekday_rule():
+    old = listing("신청기간: 2028-03-01~2028-03-05\n접수시간: 평일만 09:00~16:00")
+    new = listing(
+        "신청 마감: 2028-03-08\n접수시간: 매일 09:00~18:00",
+        n=2,
+        title="[연장] 교내 별빛 공모전",
+        posted="2028-03-02",
+    )
+    q = "2028-03-04 17:00 기준 접수 중인 공모전"
+    assert decide(old, q=q) is None
+    assert decide(old, new, q=q).ids == (1, 2)
