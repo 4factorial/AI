@@ -351,3 +351,147 @@ def test_negative_requirement_is_not_a_positive_interview():
     )
     r = response(answer="재학생은 면접이 필수가 아닙니다.")
     assert not evaluate(q, r, 0.95, True)[-1].passed
+
+
+@pytest.mark.parametrize(
+    "text, correct",
+    [
+        ("5일이 아니라 6일입니다.", False),
+        ("5일은 아닙니다.", False),
+        ("5일이 아닌 6일", False),
+        ("6일이 아닌 5일입니다.", True),
+        ("정정합니다. 5일입니다.", True),
+        ("5일 말고 7일입니다.", False),
+        ("차이는 4일입니다.\n- 동관 · 5일\n- 서관 · 9일", False),
+        ("동관은 5일, 서관은 9일로 차이는 4일입니다.", False),
+        ("동관은 4일, 서관은 9일로 차이는 5일입니다.", True),
+        ("차이는 5일이 아니라 6일입니다.", False),
+        ("5일과 6일입니다.", False),
+        ("5일 남은 게 아니라 5일 지났습니다.", False),
+        ("5일이 지났습니다.", False),
+    ],
+)
+def test_conclusion_over_operands(text, correct):
+    decisions = evaluate(item(), response(answer=text), 0.95, not correct)
+    assert decisions[4].passed is decisions[6].passed is correct
+
+
+@pytest.mark.parametrize("unit", [None, "", "  "])
+def test_integer_without_unit_is_rejected(tmp_path, unit):
+    q = item(unit=unit)
+    fixture(tmp_path, [q], [response()])
+    with pytest.raises(ValueError, match="unit"):
+        load(tmp_path)
+    for ans in ("5명", "50일"):
+        assert not facts(q, ans)
+
+
+@pytest.mark.parametrize("op", ["이상", "이하", "미만", "초과"])
+def test_inclusive_and_exclusive_bounds(op):
+    q = item(
+        kind="threshold",
+        value=None,
+        unit=None,
+        flag=True,
+        reference=f"3.5점 {op}",
+        terms=[f"3.5점 {op}"],
+    )
+    for actual in ("이상", "이하", "미만", "초과", ""):
+        result = evaluate(
+            q, response(answer=f"평점 3.5점 {actual}이면 지원 가능합니다."), 0.99, True
+        )
+        assert result[4].passed is result[-1].passed is (op == actual)
+    assert not facts(q, f"13.5점 {op}이면 지원 가능합니다.")
+    assert not facts(q, f"3.5점 {op}이 아닙니다. 지원 가능합니다.")
+
+
+@pytest.mark.parametrize(
+    "answer,correct",
+    [
+        ("동관보다 서관이 먼저입니다.", False),
+        ("서관보다 동관이 먼저입니다.", True),
+        ("서관이 동관보다 먼저입니다.", False),
+        ("동관이 서관보다 늦습니다.", False),
+        ("서관이 동관보다 늦습니다.", True),
+        ("개방 순서 비교 결과\n동관입니다.", True),
+        ("동관, 서관", False),
+        ("서관이 아니라 동관입니다.", True),
+        ("동관입니다.\n- 서관 · 6월 2일", True),
+        ("동관(2030-02-01)이 서관(2030-02-02)보다 빠릅니다.", True),
+        ("서관입니다.\n- 동관 · 6월 2일", False),
+    ],
+)
+def test_selected_name_distinct_from_comparison_and_evidence(answer, correct):
+    q = item(
+        kind="old_text",
+        question="더 빠른 곳은?",
+        value=None,
+        unit=None,
+        terms=["동관"],
+        reference="동관",
+        support={82: "서관"},
+    )
+    result = evaluate(q, response(answer=answer), 0.99, not correct)
+    assert result[4].passed is result[-1].passed is correct
+
+
+def test_tie_requires_all_and_only_the_selected_names():
+    q = item(
+        kind="winner",
+        value=None,
+        unit=None,
+        terms=["가관", "나관"],
+        reference="가관 / 나관",
+        exclude=["다관"],
+    )
+    assert facts(q, "결과\n가관과 나관입니다.")
+    assert not facts(q, "가관입니다.")
+    assert not facts(q, "가관, 나관, 다관")
+
+
+def test_full_text_embedding_and_explicit_limit():
+    from evaluation.models import EMBEDDING, encode_full, key
+
+    class Encoder:
+        max_seq_length = 600
+
+        @staticmethod
+        def tokenizer(texts, *, truncation, padding):
+            assert not truncation and not padding
+            return {"input_ids": [list(text) for text in texts]}
+
+        def encode(self, texts, **kwargs):
+            return [text[: self.max_seq_length][-1] for text in texts]
+
+    common = "가" * 599
+    assert encode_full(Encoder(), [common + "갑", common + "을"]) == ["갑", "을"]
+    with pytest.raises(ValueError, match="601"):
+        encode_full(Encoder(), [common + "끝."])
+    assert vector_key(item(), common) != key(EMBEDDING, item().reference, common)
+
+
+@pytest.mark.parametrize("valid,answer", [(False, "형식 오류"), (True, "  ")])
+def test_no_model_inputs_need_no_cache_and_clear_stale_reports(tmp_path, valid, answer):
+    from evaluation.models import embed, judge
+
+    q = item()
+    r = response(answer=answer, valid=valid, baseline=False, baseline_text=False)
+    fixture(tmp_path, [q], [r])
+    items, rs = load(tmp_path)
+    stale = ["numeric-check.csv", "agreement.csv", "review-results.csv"]
+    for filename in stale:
+        (tmp_path / filename).write_text("old")
+    (tmp_path / "review.csv").write_text("keep")
+    embed(tmp_path, items, rs, "cpu")
+    judge(tmp_path, items, rs, 1)
+    report(tmp_path, items, rs, None)
+    assert all(not (tmp_path / name).exists() for name in stale)
+    assert (tmp_path / "review.csv").read_text() == "keep"
+    rows = read_csv(tmp_path / "comparison.csv")
+    assert len(rows) == 14 and all(x["passed"] == "0" for x in rows)
+    assert not (tmp_path / "judge.jsonl").exists()
+    (tmp_path / "judge.jsonl").touch()
+    (tmp_path / "similarity.jsonl").touch()
+    report(tmp_path, items, rs, None)
+    with pytest.raises(ValueError, match="judge version"):
+        report(tmp_path, items, [response()], None)
