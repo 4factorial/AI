@@ -104,14 +104,31 @@ ADMIN_PREFIX = re.compile(
     r"(?:추천|공문|서류보완|선발자|합격자|상담|취소|변경)"
     r"(?:대상자|서류|명단|공문|대학|서|자|[()·:/])*$"
 )
+# Whitespace is removed before parsing. A noun alone (e.g. "심사" in
+# "심사 후 확정 예정") is not enough to end a deadline field.
+FIELD_PREFIX = r"^(?:까지)?[.,/·;:※]*[-–—•▪●○▶■]?[(\[]?"
+FIELD = re.compile(FIELD_PREFIX + r"(?P<label>[가-힣A-Za-z·]{1,24})[:：]")
 NEXT_SECTION = re.compile(
-    r"^(?:까지)?[.,/·;:※]*[-–—]?[(\[]?(?:(?:행사|교육|강의|수업|발표|면접|심사|시험|납부|발대식|선발|결과|합격자|합격)"
-    r"|(?:소속|각)?대학|추천|공문|신청방법|접수방법|제출처|신청양식|제출양식|문의|장소|대상|유의사항)"
+    FIELD_PREFIX + r"(?:"
+    r"(?:행사|교육|강의|수업|발표|면접|심사|시험|납부|발대식|선발|결과|합격자|합격)"
+    r"(?:일시|일정|일자|일|기간|발표)?(?=\d)"
+    r"|신청방법|접수방법|제출처|신청양식|제출양식|문의|장소|유의사항|담당교수|강의실)"
 )
 EXTENSION = re.compile(
     r"^(?:까지)?[,./※]*(?:[(\[])?(?:기한|기간|마감일)?(?:연장(?:후|기한|마감)?[:：]?|"
     r"(?=\d[^()\]]{0,32}?(?:까지|로|로서)연장))"
 )
+
+
+def _next_section(tail: str) -> bool:
+    field = FIELD.match(tail)
+    if field:
+        # A labelled alternative or revision still belongs to this deadline.
+        return not re.search(
+            r"또는|혹은|아니면|대안|연장|변경|정정|미정|취소|검토|확정|예정|마감|기한",
+            field["label"],
+        )
+    return bool(NEXT_SECTION.match(tail))
 
 
 def _skip_date_notes(tail: str) -> str:
@@ -126,8 +143,14 @@ def _skip_date_notes(tail: str) -> str:
 
 def _check_closing_tail(tail: str) -> None:
     """Do not select a date if its own field still offers alternatives."""
-    if NEXT_SECTION.match(tail):
+    if _next_section(tail):
         return
+    # Check the entire qualifying note, stopping before another field.
+    note = re.match(r"^(?:까지)?[.,/·;:※]*[(\[]([^()\[\]]*)", tail)
+    if note and re.search(
+        r"후확정|(?:변경|확정|연장|취소|검토)예정|미확정|연장검토|기한미정", note[1]
+    ):
+        raise ValueError("conditional deadline")
     rest = tail.removeprefix("까지").lstrip(".,/·;:([※")
     if (
         re.match(
@@ -170,7 +193,7 @@ def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
         and not (new.timed and old.timed and new.at > old.at)
     ):
         raise ValueError("extension must be later")
-    if not NEXT_SECTION.match(remaining) and (
+    if not _next_section(remaining) and (
         DAY.search(remaining.split(")", 1)[0][:32])
         or re.search(r"예정|검토|미정|취소|불가", remaining[:12])
     ):
@@ -222,7 +245,7 @@ def parse_window(
         ):
             raise ValueError("reverse range")
         if (
-            not NEXT_SECTION.match(rest)
+            not _next_section(rest)
             and re.match(r"[,/]|및\d|[~∼～]\d", rest)
             and DAY.search(rest[:16])
             and not EXTENSION.match(rest)
