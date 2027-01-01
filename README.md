@@ -2,7 +2,7 @@
 
 [BE](https://github.com/4factorial/BE)의 `RagClient`와 연결할 검색·추론 코드와 평가 도구를 관리한다. [crawler](https://github.com/4factorial/crawler)는 공지와 첨부파일을 수집한다.
 
-[AI API 명세](docs/api.md)에서 요청 예시와 BE 환경변수를 확인할 수 있다. 현재 Qwen3 임베딩은 선택적으로 실행할 수 있다. 공지 분류와 신청 정보는 [공지 사전 구조화](docs/notice-analysis.md)에서 처리한다. 답변 생성은 후속 작업이다.
+[AI API 명세](docs/api.md)에서 요청 예시와 BE 환경변수를 확인할 수 있다. 현재 Qwen3 임베딩은 선택적으로 실행할 수 있다. 공지 분류와 신청 정보는 [공지 사전 구조화](docs/notice-analysis.md)에서 처리한다. 답변 생성은 [Gemma 4 연동 및 실행 방법](docs/answer-generation.md)을 참고한다.
 
 ## AI 서버 실행
 
@@ -17,7 +17,7 @@ uv run --locked uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-access-lo
 
 ### BE 답변 요청
 
-BE의 `AI_BASE_URL`에 `http://127.0.0.1:8001/v1`처럼 `/v1`까지 지정한다. `POST /v1/answer`는 대화방에서 선택한 `board`(`general` 또는 `academic`)를 답변 서비스에 전달한다. 전체 공지는 생략하거나 `null`을 보낸다. 기본 서버는 답변 서비스가 연결되기 전까지 503을 반환한다. [요청과 응답 예시](docs/api.md#답변)를 참고한다.
+BE의 `AI_BASE_URL`에 `http://127.0.0.1:8001/v1`처럼 `/v1`까지 지정한다. `POST /v1/answer`는 대화방에서 선택한 `board`(`general` 또는 `academic`)를 답변 서비스에 전달한다. 전체 공지는 생략하거나 `null`을 보낸다. 기본값 `ANSWER_MODE=off`에서는 답변 서비스를 주입하지 않으면 503을 반환한다. 로컬 DB와 Ollama를 준비한 뒤 `ANSWER_MODE=hybrid`로 검색·계산·생성을 연결할 수 있다. [요청과 응답 예시](docs/api.md#답변)를 참고한다.
 
 ### 로컬 Qwen3 임베딩
 
@@ -62,7 +62,7 @@ RERANKER_MODE=fixed RERANKER_CANDIDATES=20 uv run --locked --group local uvicorn
 
 ## 공지 계산 및 비교
 
-`POST /v1/reason`은 질문과 한국 기준 날짜를 받아 공지별 근거와 계산 결과를 반환한다. 기간과 수치 계산, 대상별 보완 검색, 여러 공지 비교 및 목록 선별을 지원한다. [요청 예시와 판단 보류 기준](docs/reasoning.md)을 참고한다. 자연어 답변은 별도 단계다.
+`POST /v1/reason`은 질문과 한국 기준 날짜를 받아 공지별 근거와 계산 결과를 반환한다. 기간과 수치 계산, 대상별 보완 검색, 여러 공지 비교 및 목록 선별을 지원한다. [요청 예시와 판단 보류 기준](docs/reasoning.md)을 참고한다. 자연어 답변은 `POST /v1/answer`로 요청한다.
 
 ### 계산 근거 확장
 

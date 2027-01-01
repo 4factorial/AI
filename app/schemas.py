@@ -8,6 +8,7 @@ from pydantic import (
     Field,
     FiniteFloat,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 
@@ -32,7 +33,12 @@ class AnswerRequest(Contract):
 class RagResult(Contract):
     answer: Text
     # BE public.notice_analyses.id, never the school's seq.
-    notice_ids: list[Annotated[int, Field(strict=True, gt=0)]]
+    notice_ids: list[Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]]
+
+    @field_validator("answer", mode="before")
+    @classmethod
+    def postgres_text(cls, value: object) -> object:
+        return value.replace("\x00", "") if isinstance(value, str) else value
 
 
 class NoticeText(Contract):

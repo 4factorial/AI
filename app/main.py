@@ -5,6 +5,7 @@ from secrets import compare_digest
 from time import perf_counter
 from typing import Annotated
 
+import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
@@ -15,6 +16,8 @@ from pydantic import ValidationError
 from app.analysis.notice import analyze_notice
 from app.config import Settings
 from app.db.pool import Database
+from app.generation.ollama import GenerationError, Ollama, Unavailable
+from app.generation.service import AnswerService
 from app.providers import Encoder, LocalEncoder, RagService
 from app.reasoning.engine import ReasonRequest, ReasonResult
 from app.reasoning.service import reason
@@ -66,7 +69,19 @@ def create_app(
                 candidates=settings.reranker_candidates,
                 query_mode=settings.query_mode,
             )
-            yield
+            if rag is not None or settings.answer_mode == "off":
+                yield
+                return
+            async with httpx.AsyncClient(
+                trust_env=False, follow_redirects=False
+            ) as client:
+                api.state.answers = AnswerService(
+                    api.state.retriever, settings, Ollama(client, settings)
+                )
+                try:
+                    yield
+                finally:
+                    del api.state.answers
 
     api = FastAPI(title="KAU internal AI", version="0.1.0", lifespan=lifespan)
 
@@ -158,12 +173,24 @@ def create_app(
             raise HTTPException(503, "database_unavailable") from None
 
     @router.post("/answer")
-    async def answer(payload: AnswerRequest) -> RagResult:
-        if rag is None:
+    async def answer(request: Request, payload: AnswerRequest) -> RagResult:
+        provider = (
+            rag if rag is not None else getattr(request.app.state, "answers", None)
+        )
+        if provider is None:
             raise HTTPException(503, "rag_not_configured")
-        if payload.board is None:
-            return await rag.answer(payload.question, payload.today)
-        return await rag.answer(payload.question, payload.today, board=payload.board)
+        try:
+            if payload.board is None:
+                return await provider.answer(payload.question, payload.today)
+            return await provider.answer(
+                payload.question, payload.today, board=payload.board
+            )
+        except (GenerationError, InvalidQueryVector):
+            raise HTTPException(502, "invalid_backend_response") from None
+        except (Unavailable, TimeoutError, Error):
+            raise HTTPException(503, "backend_unavailable") from None
+        except ValidationError:
+            raise HTTPException(422, "invalid_request") from None
 
     @router.post("/analyze")
     async def analyze(payload: NoticeText) -> NoticeAnalysis:
