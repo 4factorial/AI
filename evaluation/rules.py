@@ -134,9 +134,15 @@ DENIED = re.compile(
     r"^(?:이|가|은|는|도|이란|이라는|인것)?(?:아니|아닌|아닙|아님|말고|대신|안되|맞지않)"
 )
 RESULT = re.compile(
-    r"(?:차이|합계|합산|합하면|합치면|합은|정답|결과|즉|다시말해|다시말하면|최종(?:인원|금액)?|총액)"
+    r"(?:차이|합계|합산|합하면|합치면|합은|정답|결과|최종(?:인원|금액)?|총액)"
     r"(?:은|는|가|이|로)?(?::)?(?:총|약)?$"
 )
+
+
+# An explanation inherits its antecedent's role. Require a direct
+# connection so an intervening subject or a different unit breaks the link.
+CLAIM_END = r"(?:이|가|은|는)?(?:차이)?(?:입니다|이에요|예요|이며|이고|으로|로|이다|남았습니다|남음|됩니다|납니다)?[.:]*"
+RESTATEMENT = re.compile(CLAIM_END + r"(?:즉|다시말해|다시말하면):?(?:약)?")
 
 
 # Only a direction attached to the quantity can supply its sign. A past
@@ -160,11 +166,19 @@ def quantity(answer: str, value: int, unit: str) -> bool:
     claims = set()
     remaining = set()
     conclusions = set()
+    previous = None
     for line in answer.splitlines():
         # Keep sentence punctuation distinct from a fractional value.
         line = re.sub(r"(?<!\d)\.\s+(?=\d)", ": ", line)
         text = re.sub(r"\d{1,2}월\d{1,2}일", " ", normal(line))
+        offset = 0
+        if not text:
+            continue
         for m in re.finditer(r"(?<![\d.])(-?\d+(?:\.\d+)?)" + re.escape(unit), text):
+            link = text[offset : m.start()]
+            offset = m.end()
+            antecedent = previous if RESTATEMENT.fullmatch(link) else None
+            previous = None
             before, after = text[: m.start()], text[m.end() :]
             if DENIED.match(after) or re.match(r"^(?:이|가)?되지않", after):
                 continue
@@ -185,13 +199,18 @@ def quantity(answer: str, value: int, unit: str) -> bool:
             # Operands may each have a direction of their own. Never put
             # them in the same set as the arithmetic result.
             if RESULT.search(before) or after.startswith("차이"):
-                conclusions.add(amount)
+                previous = conclusions
+            elif antecedent is not None and antecedent is not claims:
+                previous = antecedent
             elif REMAINING_PREFIX.search(before) or direction.startswith(
                 ("남았", "남음", "남아", "남은")
             ):
-                remaining.add(amount)
+                previous = remaining
             else:
-                claims.add(amount)
+                previous = claims
+            previous.add(amount)
+        if not offset or not re.fullmatch(CLAIM_END, text[offset:]):
+            previous = None
     return (conclusions or remaining or claims) == {value}
 
 
