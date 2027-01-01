@@ -535,3 +535,38 @@ def test_comparison_heading_is_not_a_vote_for_every_named_option():
         answer="동관과 서관 비교 결과\n서관보다 동관이 먼저입니다.", ids=[71, 82]
     )
     assert evaluate(q, r, 0.0, False)[-1].passed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "마감 후 경과된 시간은 5분입니다.",
+        "마감 후 경과한 시간은 5분입니다.",
+        "신청 시한을 초과한 시간은 약 5분입니다.",
+        "기준 시각이 지난 지 5분입니다.",
+        "마감 이후 5분 경과했습니다.",
+        "마감이 지났고 경과 시간은 5분입니다.",
+    ],
+)
+def test_elapsed_time_never_credited_as_remaining(text):
+    for v in (-5, 5):
+        q = item(unit="분", value=v, reference="5분 지남" if v < 0 else "5분 남음")
+        result = evaluate(q, response(answer=text), 0.99, True)
+        assert result[4].passed is result[-1].passed is (v < 0)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("동관의 남은 기간은 5일, 서관의 남은 기간은 9일로 차이는 4일입니다.", 4),
+        ("차이는 4일입니다. 동관은 5일 남았고 서관은 9일 남았습니다.", 4),
+        ("남은 기간은 5일과 9일입니다. 합계는 14일입니다.", 14),
+        ("마감 후 경과된 기간은 5일과 9일입니다. 두 기간은 4일 차이입니다.", 4),
+        ("각각 5일 남았고 9일 남았습니다. 총합은 14일입니다.", 14),
+    ],
+)
+def test_remaining_operands_do_not_override_arithmetic(text, expected):
+    for v in (5, 9, expected):
+        q = item(value=v, reference=f"{v}일")
+        result = evaluate(q, response(answer=text), 0.99, True)
+        assert result[4].passed is result[-1].passed is (v == expected)
