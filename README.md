@@ -82,6 +82,10 @@ uv run --locked python -m app.worker --dry-run
 
 실제 저장은 LOCAL_EMBEDDINGS=true와 로컬 모델 캐시가 필요하다. --interval을 지정하면 주기적으로 변경분을 처리한다.
 
+## 오프라인 답변 평가
+
+저장한 답변과 정답 기준으로 7개 채점 방식을 비교한다. 실행 방법과 표본 검토 기준은 [답변 평가 문서](docs/answer-evaluation.md)를 참고한다.
+
 ## 테스트
 
 ```sh
