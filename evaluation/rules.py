@@ -142,7 +142,9 @@ RESULT = re.compile(
 # An explanation inherits its antecedent's role. Require a direct
 # connection so an intervening subject or a different unit breaks the link.
 CLAIM_END = r"(?:이|가|은|는)?(?:차이)?(?:입니다|이에요|예요|이며|이고|으로|로|이다|남았습니다|남음|됩니다|납니다)?[.:]*"
-RESTATEMENT = re.compile(CLAIM_END + r"(?:즉|다시말해|다시말하면):?(?:약)?")
+CONNECTOR = r"(?:즉|다시말해|다시말하면):?(?:약)?"
+RESTATEMENT = re.compile(CLAIM_END + CONNECTOR)
+SUMMARY = re.compile(CONNECTOR + "$")
 
 
 # Only a direction attached to the quantity can supply its sign. A past
@@ -165,7 +167,9 @@ def quantity(answer: str, value: int, unit: str) -> bool:
     unit = unit.strip()
     claims = set()
     remaining = set()
+    summaries = set()
     conclusions = set()
+    operands = 0
     previous = None
     for line in answer.splitlines():
         # Keep sentence punctuation distinct from a fractional value.
@@ -198,8 +202,21 @@ def quantity(answer: str, value: int, unit: str) -> bool:
                 amount = -amount
             # Operands may each have a direction of their own. Never put
             # them in the same set as the arithmetic result.
-            if RESULT.search(before) or after.startswith("차이"):
+            if (
+                RESULT.search(before)
+                or after.startswith("차이")
+                or antecedent is conclusions
+            ):
                 previous = conclusions
+            elif (
+                operands >= 2
+                and SUMMARY.search(before)
+                and not after.startswith(("이고", "이며", "로서", "으로서"))
+            ):
+                # After two inputs, a summary can state the result without
+                # repeating the word "difference". Explicit results take
+                # priority over explanations of intermediate operands.
+                previous = summaries
             elif antecedent is not None and antecedent is not claims:
                 previous = antecedent
             elif REMAINING_PREFIX.search(before) or direction.startswith(
@@ -208,10 +225,12 @@ def quantity(answer: str, value: int, unit: str) -> bool:
                 previous = remaining
             else:
                 previous = claims
+            if (previous is claims or previous is remaining) and antecedent is None:
+                operands += 1
             previous.add(amount)
         if not offset or not re.fullmatch(CLAIM_END, text[offset:]):
             previous = None
-    return (conclusions or remaining or claims) == {value}
+    return (conclusions or summaries or remaining or claims) == {value}
 
 
 BOUNDARY = re.compile(
