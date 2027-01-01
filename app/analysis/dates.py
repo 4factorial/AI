@@ -190,8 +190,11 @@ def _check_closing_tail(tail: str) -> None:
     """Do not select a date if its own field still offers alternatives."""
     # Consume only the break itself. A following alternative date or
     # qualification still belongs to the deadline, even in the same note.
+    after_break = False
     while pause := BREAK_FIELD.match(tail):
+        after_break = True
         tail = tail[pause.end() :].lstrip(".,/·;:※)]】")
+    tail = without_event_updates(tail).lstrip(".,/·;:※)]】")
     # An application heading can itself be the warning ("신청 기한 미정").
     if PENDING_DEADLINE.match(tail):
         raise ValueError("conditional deadline")
@@ -203,7 +206,7 @@ def _check_closing_tail(tail: str) -> None:
     prefix = re.match(FIELD_PREFIX, tail)
     if (
         prefix
-        and prefix[0].endswith(("(", "["))
+        and (after_break or prefix[0].endswith(("(", "[")))
         and re.search(
             r"후확정|(?:변경|확정|연장|취소|검토)예정|미확정|연장검토|기한미정",
             re.split(r"[()\[\]]", tail[prefix.end() :], maxsplit=1)[0],
@@ -245,7 +248,7 @@ def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
     if strict:
         # In "(1월 5일까지 연장)" the suffix completes the replacement date.
         remaining = re.sub(r"^(?:까지|로서|로)연장", "", remaining)
-        remaining = _skip_date_notes(remaining)
+        remaining = without_event_updates(_skip_date_notes(remaining))
         _check_closing_tail(remaining)
     if new.at.date() < old.at.date() or (
         new.at.date() == old.at.date()
@@ -289,6 +292,18 @@ DEADLINE_WARNING = re.compile(DEADLINE_LABEL + PENDING_CHANGE)
 PENDING_DEADLINE = re.compile(
     rf"^[(\[【]?(?:단,?)?(?:{DEADLINE_LABEL})?{PENDING_CHANGE}"
 )
+
+
+# A named, separate schedule may be undecided. Remove just that field so
+# a subsequent application warning in the same note still takes effect.
+EVENT_UPDATE = re.compile(
+    r"(?:면접|필기시험|시험|심사|결과발표|합격자발표|발표|교육|수업|강의|행사)"
+    rf"(?:기간|일시|일정|일자|일|시간)(?:이|은|는|가)?[:：]?{PENDING_CHANGE}"
+)
+
+
+def without_event_updates(text: str) -> str:
+    return EVENT_UPDATE.sub("", text)
 
 
 def weekdays(value: str) -> frozenset[int]:
@@ -377,7 +392,7 @@ WEEKLY_CLOCK = re.compile(
 
 
 def _scope_breaks(text: str, days: str) -> str:
-    """A break in a single weekday row inherits the row unless explicitly scoped."""
+    """A break inherits its preceding weekday row unless explicitly scoped."""
 
     def scope_break(clause: re.Match[str]) -> str:
         if any(clause[name] for name in ("scope", "inner", "suffix")):
@@ -407,28 +422,29 @@ def weekly_schedule(*sources: str) -> tuple[tuple[str, ...], Week]:
                 continue
             # A range qualifying a break is not a session.
             pieces = []
-            offset = 0
             # Mask break spans without shifting offsets in the original line.
             scan = BREAK_CLAUSE.sub(lambda m: " " * len(m[0]), line)
             scan = FIELD_BOUNDARY.split(scan, maxsplit=1)[0]
             day_clocks = list(WEEKLY_CLOCK.finditer(scan))
-            for match in day_clocks:
+            if not day_clocks:
+                lines.append(raw)
+                continue
+            pieces.append(line[: day_clocks[0].start()])
+            for index, match in enumerate(day_clocks):
                 if re.match(
                     r"^(?:[,/·、;]|및|그리고|또는)(?=오전|오후|\d{1,2}[:시])",
                     scan[match.end() :],
                 ):
                     raise ValueError("unclear weekday hours")
                 entries.append((match["days"], match["times"]))
-                pieces.append(line[offset : match.start()])
-                offset = match.end()
-            if offset:
-                suffix = line[offset:]
-                if len(day_clocks) == 1:
-                    suffix = _scope_breaks(suffix, day_clocks[0]["days"])
-                pieces.append(suffix)
-                lines.append("".join(pieces).strip(" ,·/;()[]"))
-            else:
-                lines.append(raw)
+                # A row owns the text up to the next schedule on this line.
+                stop = (
+                    day_clocks[index + 1].start()
+                    if index + 1 < len(day_clocks)
+                    else len(line)
+                )
+                pieces.append(_scope_breaks(line[match.end() : stop], match["days"]))
+            lines.append("".join(pieces).strip(" ,·/;()[]"))
         cleaned.append("\n".join(lines))
     if len(entries) < 2:
         return sources, ()

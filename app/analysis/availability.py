@@ -57,14 +57,16 @@ class Availability:
     days_specified: bool = False
     weekly: Week = ()
 
-    def revised(self, change: "Availability") -> "Availability":
+    def revised(
+        self, change: "Availability", *, replaces_clock: bool = False
+    ) -> "Availability":
         """Carry over only the constraints a partial revision does not replace."""
         return Availability(
             weekdays=change.weekdays if change.days_specified else self.weekdays,
             breaks=change.breaks or self.breaks,
             unknown=self.unknown or change.unknown,
             days_specified=self.days_specified or change.days_specified,
-            weekly=change.weekly if change.days_specified else self.weekly,
+            weekly=change.weekly if replaces_clock or change.weekly else self.weekly,
         )
 
     def allows(self, day: date, at: time | None) -> bool | None:
