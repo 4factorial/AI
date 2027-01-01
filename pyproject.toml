@@ -18,6 +18,7 @@ dev = [
 ]
 local = [
     "sentence-transformers>=5.2,<6",
+    "torch>=2.6,<3",
     "transformers>=4.55,<5",
 ]
 morphology = [
@@ -26,6 +27,15 @@ morphology = [
 
 [tool.uv]
 package = false
+
+# PyPI's Linux wheels pull in several GB of CUDA packages. The server runs on CPU.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
