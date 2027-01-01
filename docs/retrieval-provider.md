@@ -1,6 +1,6 @@
 # 임베딩과 재정렬 제공자 선택
 
-기존 배포 설정에서는 외부 검색 API를 호출하지 않는다. 질문과 공지의 임베딩을 함께 바꾸고 재정렬과 답변 제공자는 각각 선택한다. BE의 요청·응답 형식과 DB 스키마는 유지한다.
+코드 기본값은 외부 검색 API를 호출하지 않는다. Docker 이미지는 외부 API를 기본으로 사용한다. 질문과 공지의 임베딩을 함께 바꾸고 재정렬과 답변 제공자는 각각 선택한다. BE의 요청·응답 형식과 DB 스키마는 유지한다.
 
 ## 실행
 
@@ -23,7 +23,7 @@ ANSWER_MODE=hybrid
 - `EMBEDDING_PROVIDER=local`은 기존 `LOCAL_EMBEDDINGS` 설정을 따른다. 꺼져 있으면 BM25만 사용한다. `openrouter`는 [BGE-M3](https://openrouter.ai/baai/bge-m3)의 1,024차원 벡터를 사용한다. 로컬 임베딩을 함께 활성화하면 구동을 거부한다.
 - `RERANKER_PROVIDER=local`은 BGE, `openrouter`는 [Qwen3 Reranker 0.6B](https://openrouter.ai/qwen/qwen3-reranker-0.6b)를 사용한다. `RERANKER_MODE=off`면 호출하지 않는다. `fixed`는 `RERANKER_CANDIDATES`를, `adaptive`는 목록 30건·비교 20건을 쓴다. `ADAPTIVE_CANDIDATES=10`이면 두 유형에서 모두 10건을 사용한다. 개별 요청의 반환 개수가 더 크면 후보 수도 그만큼 늘린다.
 - 외부 점수는 문서 순위에만 사용한다. 엔티티 연결의 로컬 BGE 전용 점수 기준을 적용하지 않는다. 외부 재정렬에서는 `ENTITY_LINKING=reranker`를 사용할 수 없고 `adaptive`는 다른 신호를 사용한다.
-- `OPENROUTER_CONCURRENCY`는 한 프로세스의 임베딩·재정렬이 공유하는 동시 호출 상한이다. 재정렬은 기존 검색기별 직렬화를 유지한다. LLM과 별도 Worker는 각자 한도를 적용한다. 위 예시의 형태소 분석 비활성·외부 전용 구성은 기본 Python 의존성만으로 실행할 수 있다. 기존 CPU Dockerfile은 여전히 두 로컬 모델을 포함한다.
+- `OPENROUTER_CONCURRENCY`는 한 프로세스의 임베딩·재정렬이 공유하는 동시 호출 상한이다. 재정렬은 기존 검색기별 직렬화를 유지한다. LLM과 별도 Worker는 각자 한도를 적용한다. 위 예시의 형태소 분석 비활성·외부 전용 구성은 기본 Python 의존성만으로 실행할 수 있다. `Dockerfile`은 로컬 모델 없이 두 제공자를 `openrouter`로 설정한다.
 
 ## 전환과 복구
 

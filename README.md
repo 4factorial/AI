@@ -39,19 +39,25 @@ uv run --locked --group local hf download Qwen/Qwen3-Embedding-0.6B
 LOCAL_EMBEDDINGS=true uv run --locked --group local uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-access-log
 ```
 
-`.env.example`을 참고한다. `EMBEDDING_DEVICE`는 auto, mps, cuda, cpu 중 하나를 선택한다. 기본 설치에서는 로컬 모델 의존성을 제외한다.
+`.env.example`을 참고한다. `EMBEDDING_DEVICE`는 auto, mps, cuda, cpu 중 하나를 선택한다. 기본 설치에서는 로컬 모델 의존성을 제외한다. 리눅스에서는 `uv.lock`이 CPU용 torch를 설치한다. 리눅스 GPU 서버에서 실행하려면 `pyproject.toml`의 `tool.uv.sources`를 바꾼다.
 
 ## Docker와 Railway
 
-`Dockerfile`은 Qwen3 임베딩과 BGE 재정렬 모델, 형태소 분석기를 포함한 CPU용 이미지를 만든다. 리눅스에서는 `uv.lock`이 CPU용 torch를 설치한다. 리눅스 GPU 서버에서 실행하려면 `pyproject.toml`의 `tool.uv.sources`를 바꾼다.
+`Dockerfile`은 임베딩과 재정렬을 OpenRouter로 호출하는 이미지를 만든다. 로컬 모델과 torch는 포함하지 않으므로 `LOCAL_EMBEDDINGS`를 켜지 않는다. `EMBEDDING_PROVIDER`와 `RERANKER_PROVIDER`의 기본값이 `openrouter`이고, `OPENROUTER_API_KEY`가 없으면 서버가 시작되지 않는다. 키 없이 실행하려면 `EMBEDDING_PROVIDER=local`, `RERANKER_MODE=off`, `ANSWER_MODE=off`로 키워드 검색만 사용한다.
 
 ```sh
 docker build -t kau-ai .
-docker run --rm -p 127.0.0.1:8001:8001 -e AI_API_KEY \
-  -e LOCAL_EMBEDDINGS=true -e EMBEDDING_DEVICE=cpu -e RERANKER_MODE=adaptive kau-ai
+docker run --rm -p 127.0.0.1:8001:8001 -e AI_API_KEY -e OPENROUTER_API_KEY \
+  -e RERANKER_MODE=adaptive -e ADAPTIVE_CANDIDATES=10 kau-ai
 ```
 
-Railway는 루트의 `Dockerfile`로 빌드한다. 환경변수는 [.env.example](.env.example)을 참고해 서비스의 Variables에 설정한다. 모델을 모두 불러온 뒤 요청을 받으므로 Healthcheck Path를 `/health`로 지정하면 준비되기 전에는 이전 배포가 계속 응답한다.
+Railway는 루트의 `Dockerfile`로 빌드한다. 환경변수는 [.env.example](.env.example)을 참고해 서비스의 Variables에 설정한다. 재정렬은 `RERANKER_MODE`를 `fixed`나 `adaptive`로 설정해야 호출한다. Healthcheck Path를 `/health`로 지정하면 준비되기 전에는 이전 배포가 계속 응답한다.
+
+같은 이미지로 [Worker](docs/worker.md)를 실행해 공지 벡터를 저장한다. 벡터가 없으면 검색은 키워드만 사용한다.
+
+```sh
+docker run --rm -e DATABASE_URL -e OPENROUTER_API_KEY kau-ai python -m app.worker --dry-run
+```
 
 ## 데이터베이스
 
@@ -102,7 +108,7 @@ RERANKER_MODE=fixed RERANKER_CANDIDATES=20 uv run --locked --group local uvicorn
 uv run --locked python -m app.worker --dry-run
 ```
 
-실제 저장은 LOCAL_EMBEDDINGS=true와 로컬 모델 캐시가 필요하다. --interval을 지정하면 주기적으로 변경분을 처리한다.
+실제 저장은 `EMBEDDING_PROVIDER=openrouter`와 키, 또는 LOCAL_EMBEDDINGS=true와 로컬 모델 캐시가 필요하다. --interval을 지정하면 주기적으로 변경분을 처리한다.
 
 ## 오프라인 답변 평가
 
