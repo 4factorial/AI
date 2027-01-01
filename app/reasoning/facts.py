@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from fractions import Fraction
 
+from app.analysis.availability import availability
 from app.analysis.dates import (
     KST,
     Point,
@@ -13,7 +14,6 @@ from app.analysis.dates import (
     application_window,
     merge_bound,
     parse_window,
-    restricted_hours,
 )
 from app.analysis.dates import compact as date_text
 from app.analysis.dates import resolve as resolve_point
@@ -122,7 +122,7 @@ def status(hit: Evidence, today: date, at: time | None) -> str:
         raise Uncertain
     if any(p.at.date() == today and (not p.timed or at is None) for p in (start, end)):
         raise Uncertain
-    if restricted_hours(hit.body) or not start.within_hours(at):
+    if not availability(hit.body).allows(today, at) or not start.within_hours(at):
         # Off-hours do not mean the whole application period has expired.
         raise Uncertain
     return "open"

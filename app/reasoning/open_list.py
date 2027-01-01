@@ -7,13 +7,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from itertools import groupby
 
+from app.analysis.availability import BREAK_SUSPENSION, Availability, availability
 from app.analysis.dates import (
     EMPTY,
     KST,
     Point,
     Window,
     application_window,
-    restricted_hours,
     with_labelled_hours,
 )
 from app.analysis.dates import resolve as resolve_points
@@ -76,6 +76,7 @@ class Version:
     method: str | None
     invalid: bool
     until_only: bool
+    hours: Availability
 
 
 def _schedule(
@@ -85,7 +86,6 @@ def _schedule(
     if posted == date.min:
         return EMPTY, ""
     windows = []
-    undated = []
     for part in (text, attachment):
         if not part:
             continue
@@ -94,8 +94,6 @@ def _schedule(
             return EMPTY, ""
         if parsed:
             windows.append((parsed, compact(part)))
-        else:
-            undated.append(part)
     if not windows:
         windows.append(
             (application_window(title, posted, strict=True) or EMPTY, compact(title))
@@ -103,7 +101,8 @@ def _schedule(
     try:
         start = resolve_points({a for (a, _), _ in windows if a})
         end = resolve_points({b for (_, b), _ in windows if b})
-        for part in undated:
+        # Even a source with only one date can supply the clock for both.
+        for part in (text, attachment):
             start, end = with_labelled_hours((start, end), part)
     except ValueError:
         return EMPTY, ""
@@ -141,7 +140,12 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
     ):
         campus = True
     cancelled = bool(CANCEL.search(heading) or any(STOP.search(x) for x in sources))
-    pending_change = any(PENDING.search(x) for x in sources)
+    # A timed pause does not cancel the rest of the application window.
+    hours = availability(text, attachment)
+    pending_change = any(
+        PENDING.search(BREAK_SUSPENSION.sub("", x) if hours.breaks else x)
+        for x in sources
+    )
     limited = any(LIMIT.search(BENEFIT.sub("", x)) for x in sources)
     (start, end), period = _schedule(text, attachment, row.title, posted)
     until_only = bool(
@@ -162,8 +166,6 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         or row.analysis_id < 1
         or not end
         or limited
-        or restricted_hours(text)
-        or restricted_hours(attachment)
     )
     method = None
     if query.method:
@@ -180,6 +182,7 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         method,
         invalid,
         until_only,
+        hours,
     )
 
 
@@ -203,6 +206,7 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
     start = end = campus = method = None
     until_only = False
     sources = []
+    restrictions = []
     ambiguous = False
 
     # Same-day originals precede explicitly marked changes. Ignore conflicting
@@ -222,6 +226,7 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
             ambiguous = True
         if v.cancelled and same:
             start = end = campus = method = None
+            restrictions.clear()
             until_only = False
             sources = []
             continue
@@ -232,7 +237,9 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
         ):
             sources = []
         if not v.revised or v.start:
+            restrictions.clear()
             until_only = v.until_only
+        restrictions.append(v.hours)
         start = v.start or (start if v.revised else None)
         end = v.end
         campus = v.campus if v.campus is not None or not v.revised else campus
@@ -257,6 +264,12 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
     for mark in (start, end):
         if mark and day == mark.at.date() and (not mark.timed or query.at is None):
             raise Uncertain
+    for rule in restrictions:
+        allowed = rule.allows(day, query.at)
+        if allowed is None:
+            raise Uncertain
+        if not allowed:
+            return None
     if start:
         within = start.within_hours(query.at)
         if within is None:
