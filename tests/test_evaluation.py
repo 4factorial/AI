@@ -281,7 +281,12 @@ def test_explicit_dates_preserve_decimal_scores():
 
 @pytest.mark.parametrize(
     "answer",
-    ["서관이 가장 먼저 시작합니다.\n동관은 다음 날입니다.", "서관이 먼저입니다."],
+    [
+        "서관이 가장 먼저 시작합니다.\n동관은 다음 날입니다.",
+        "서관이 먼저입니다.",
+        "동관보다 서관이 먼저입니다.",
+        "비교 결과\n동관보다 서관이 먼저입니다.",
+    ],
 )
 def test_secondary_evidence_does_not_make_wrong_winner_correct(answer):
     q = item(
@@ -495,3 +500,38 @@ def test_no_model_inputs_need_no_cache_and_clear_stale_reports(tmp_path, valid, 
     report(tmp_path, items, rs, None)
     with pytest.raises(ValueError, match="judge version"):
         report(tmp_path, items, [response()], None)
+
+
+@pytest.mark.parametrize(
+    "answer,expected",
+    [
+        ("접수는 지났지만 행사까지 남은 기간은 5일입니다.", 5),
+        ("접수는 지났지만 행사는 5일 남았습니다.", 5),
+        ("접수 마감 후 2일이 지났지만 행사까지 남은 기간은 5일입니다.", 5),
+        ("접수가 끝나고 경과한 기간은 5일입니다.", -5),
+        ("접수는 지났습니다. 행사 기간은 5일입니다.", 5),
+        ("지각입니다. 마감 시각 기준과의 차이는 5일입니다.", -5),
+        ("마감 이후 5일입니다.", -5),
+        ("제출은 늦었지만 지금부터 5일이 남았습니다.", 5),
+    ],
+)
+def test_elapsed_direction_is_local_to_the_claim(answer, expected):
+    for v in (5, -5):
+        q = item(reference="5일 남음" if v > 0 else "5일 지남", value=v)
+        results = evaluate(q, response(answer=answer), 0.99, True)
+        assert results[4].passed is results[-1].passed is (v == expected)
+
+
+def test_comparison_heading_is_not_a_vote_for_every_named_option():
+    q = item(
+        kind="old_text",
+        value=None,
+        unit=None,
+        reference="동관",
+        terms=["동관"],
+        support={82: "서관"},
+    )
+    r = response(
+        answer="동관과 서관 비교 결과\n서관보다 동관이 먼저입니다.", ids=[71, 82]
+    )
+    assert evaluate(q, r, 0.0, False)[-1].passed
