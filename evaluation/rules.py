@@ -138,6 +138,18 @@ RESULT = re.compile(
 )
 
 
+# Only a direction attached to the quantity can supply its sign. A past
+# event in another clause says nothing about the current deadline.
+ELAPSED_PREFIX = re.compile(
+    r"(?:경과한?|지난|초과한?|지각한?)(?:시간|기간|일수|분수)?(?:은|는|이|가|:)?$"
+    r"|(?:접수|마감|종료)(?:일|시각)?(?:후|이후)(?:로)?$"
+    r"|지각(?:입니다\.|하였으며|하여)?마감(?:시각|시간)?기준(?:과의)?차이(?:는|가)?$"
+)
+REMAINING_PREFIX = re.compile(
+    r"(?:남은|남아있는|잔여)(?:시간|기간|일수|분수)?(?:은|는|이|가|:)?$"
+)
+
+
 def quantity(answer: str, value: int, unit: str) -> bool:
     """Prefer explicit totals/differences over operands in the explanation."""
     if not unit.strip():
@@ -164,12 +176,13 @@ def quantity(answer: str, value: int, unit: str) -> bool:
                 return False
             if unit in {"일", "시간", "분"} and (
                 PAST.match(direction)
-                or (PAST.search(before) and not direction.startswith("남"))
+                or (ELAPSED_PREFIX.search(before) and not direction.startswith("남"))
             ):
                 amount = -amount
             claims.add(amount)
             if (
                 RESULT.search(before)
+                or REMAINING_PREFIX.search(before)
                 or after.startswith("차이")
                 or direction.startswith(("남았", "남음", "남아", "남은"))
             ):
@@ -201,7 +214,11 @@ def threshold(terms: list[str], text: str) -> bool:
 
 
 def choice(item: Item, answer: str) -> bool:
-    """Compare selected names, excluding operands and separate evidence rows."""
+    """Read the selected set across lines, not from the position of a name.
+
+    In '동관보다 서관이 먼저입니다' only 서관 is selected. A heading
+    may precede this statement, and the evidence may name both options.
+    """
     required = {normal(t) for t in item.terms}
     if not required or "" in required:
         return False
