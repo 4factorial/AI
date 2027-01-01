@@ -464,13 +464,77 @@ def test_standalone_application_hours_but_not_interview_hours_restrict_listing()
 
 @pytest.mark.parametrize(
     "note",
-    [
-        "접수시간: 평일 09:00~16:00",
-        "신청시간: 매일 09:00~16:00 (점심시간 12:00~13:00 제외)",
-        "접수시간: 09:00~16:00 (주말 제외)",
-    ],
+    ["접수시간: 평일 09:00~16:00", "접수시간: 09:00~16:00 (주말 제외)"],
 )
-def test_simple_clock_cannot_confirm_weekdays_or_breaks(note):
+def test_weekday_schedule_checks_the_requested_day(note):
     row = listing("접수기간: 2028.03.01~2028.03.05", attachment=note)
+    assert decide(row, at=time(12, 30))  # Thursday
+    assert decide(row, q="2028-03-04 12:30 기준 접수 중인 공모전") is None
+
+
+def test_explicit_break_closes_then_reopens():
+    row = listing(
+        "접수기간: 2028.03.01~2028.03.05",
+        attachment="신청시간: 매일 09:00~16:00 (점심시간 12:00~13:00 제외)",
+    )
+    assert decide(row, at=time(12, 30)) is None
+    assert decide(row, at=time(13))
     with pytest.raises(Uncertain):
-        decide(row, at=time(12, 30))
+        decide(row, at=None)
+
+
+@pytest.mark.parametrize("swap", [True, False])
+@pytest.mark.parametrize(
+    "partial", ["신청 시작일: 2028-03-01", "접수 마감일: 2028-03-05"]
+)
+def test_partial_date_source_still_supplies_its_opening_hours(swap, partial):
+    body, extra = "접수기간: 2028-03-01~2028-03-05", partial + "\n접수시간: 09:00~16:00"
+    if swap:
+        body, extra = extra, body
+    row = listing(body, attachment=extra)
+    assert decide(row, at=time(8, 59)) is None
+    assert decide(row, at=time(9)).end.at.time() == time(16)
+    assert decide(row, at=time(16))
+    assert decide(row, at=time(20)) is None
+
+
+def test_split_date_bounds_share_hours_and_keep_conflicts_unknown():
+    body = "신청 시작일: 2028-03-01\n접수시간: 09:00~16:00"
+    closing = "신청 마감: 2028-03-05"
+    assert decide(listing(body, attachment=closing), at=time(20)) is None
+    with pytest.raises(Uncertain):
+        decide(listing(body, attachment=closing + "\n접수시간: 10:00~16:00"))
+
+
+def test_lunch_in_parentheses_and_whole_notice_suspension():
+    body = "신청 기간: 2028-03-01~2028-03-05 매일 09:00~16:00\n(점심시간 12:00~13:00 접수 중단)"
+    assert decide(listing(body), at=time(12, 30)) is None
+    assert decide(listing(body), at=time(13))
+    with pytest.raises(Uncertain):
+        decide(listing(body + "\n신청 잠정 중단"), at=time(14))
+
+
+def test_split_clock_gap_and_end_of_day():
+    row = listing(
+        "접수기간: 2028-03-01~2028-03-05",
+        attachment="접수시간: 09:00~12:00 / 13:00~16:00",
+    )
+    assert decide(row, at=time(12))
+    assert decide(row, at=time(12, 30)) is None
+    assert decide(row, at=time(13))
+    assert decide(row, at=time(16, 1)) is None
+
+
+def test_end_only_revision_inherits_weekdays_and_breaks():
+    old = listing(
+        "신청기간: 2028-02-28~2028-03-01 매일 09:00~16:00 (평일 한정)\n(점심시간 12:00~13:00 제외)"
+    )
+    extension = listing(
+        "접수마감: 2028-03-06 16:00",
+        n=2,
+        title="[연장] 교내 별빛 공모전",
+        posted="2028-03-01",
+    )
+    assert decide(old, extension, at=time(12, 30)) is None
+    assert decide(old, extension, at=time(14)).ids == (1, 2)
+    assert decide(old, extension, q="2028-03-04 10:00 기준 접수 중인 공모전") is None
