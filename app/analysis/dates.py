@@ -114,9 +114,11 @@ EXTENSION = re.compile(
 )
 
 
-def _skip_duration(tail: str) -> str:
-    """Consume a duration before interpreting amendments or alternatives."""
-    note = re.compile(r"^(?:까지)?[.,/·;:※]*[(\[]?(?:총)?\d+일간[)\]]?[.,/·;:※]*")
+def _skip_date_notes(tail: str) -> str:
+    """Skip closing delimiters and duration notes, never a following date."""
+    note = re.compile(
+        r"^(?:까지)?(?:[)\]]+|[.,/·;:※]*[(\[]?(?:총)?\d+일간[)\]]?[.,/·;:※]*)"
+    )
     while match := note.match(tail):
         tail = tail[match.end() :]
     return tail
@@ -129,7 +131,9 @@ def _check_closing_tail(tail: str) -> None:
     rest = tail.removeprefix("까지").lstrip(".,/·;:([※")
     if (
         re.match(
-            r"또는|혹은|및(?=\d)|아니면|미정|변경예정|or(?=\d)", rest, re.IGNORECASE
+            r"또는|혹은|및(?=\d)|아니면|미정|변경예정|(?:기한|기간|마감일)?재연장|or(?=\d)",
+            rest,
+            re.IGNORECASE,
         )
         or EXTENSION.match(rest)
         or AMENDMENT.match(rest)
@@ -144,7 +148,7 @@ def _check_closing_tail(tail: str) -> None:
 def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
     """Only an explicit, later replacement can supersede a deadline."""
     if strict:
-        tail = _skip_duration(tail)
+        tail = _skip_date_notes(tail)
     if AMENDMENT.match(tail):
         raise ValueError("ambiguous amendment")
     marker = EXTENSION.match(tail)
@@ -158,8 +162,8 @@ def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
     new, remaining = point(value, old.at.date(), old)
     if strict:
         # In "(1월 5일까지 연장)" the suffix completes the replacement date.
-        remaining = re.sub(r"^(?:까지|로서|로)연장[)\]]?", "", remaining)
-        remaining = _skip_duration(remaining)
+        remaining = re.sub(r"^(?:까지|로서|로)연장", "", remaining)
+        remaining = _skip_date_notes(remaining)
         _check_closing_tail(remaining)
     if new.at.date() < old.at.date() or (
         new.at.date() == old.at.date()
