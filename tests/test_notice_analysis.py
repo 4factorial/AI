@@ -398,3 +398,16 @@ def test_specific_target_precedes_generic_heading():
 def test_prize_mentioned_as_a_requirement(requirement):
     assert analyze("대상: " + requirement).target == requirement
     assert analyze("지원대상: " + requirement).target == requirement
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "또는 12월 10일",
+        "(12월 10일까지 연장) 또는 12월 11일",
+        "(12월 10일까지 연장 예정)",
+    ],
+)
+def test_conflicting_deadline_is_not_exposed_in_notice_fields(suffix):
+    result = analyze("신청 기간: 12월 2일 ~ 12월 8일 " + suffix)
+    assert result.application_end_at is None

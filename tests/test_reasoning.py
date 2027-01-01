@@ -766,3 +766,46 @@ async def test_ambiguous_inclusion_does_not_compute():
 async def test_explicit_count_from_today():
     assert (await solve("오늘부터 신청 마감까지 양끝 포함 며칠?")).value == 2
     assert (await solve("오늘부터 신청 마감까지 양끝 제외 며칠?")).value == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tail", ["또는 2028-03-03", "혹은 3월 4일", "변경 예정", "또는 17:00"]
+)
+async def test_alternative_deadline_does_not_become_a_fact(tail):
+    res = await solve("접수 마감은 언제?", f"{WINDOW} {tail}")
+    assert res.status == "insufficient"
+    assert res.value is None and not res.selected_ids
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("heading", ["신청방법", "제출처", "신청양식"])
+async def test_bullet_after_deadline_starts_another_field(heading):
+    result = await solve("접수 마감은 언제?", f"{WINDOW}까지\n- {heading}: 별첨 참고")
+    assert result.value == "2028-03-01T15:30:00+09:00"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("question", "value", "unit"),
+    [
+        ("마감은 언제야?", "2028-03-01T15:30:00+09:00", None),
+        ("마감은 몇 시야?", "2028-03-01T15:30:00+09:00", None),
+        ("신청 시작은 언제야?", "2028-02-28T09:00:00+09:00", None),
+        ("마감까지 며칠 남았어?", 2, "일"),
+        ("마감까지 몇 시간 남았어?", 48, "시간"),
+        ("마감까지 몇 분 남았어?", 2880, "분"),
+        ("접수 시작까지 몇 분?", -390, "분"),
+        ("접수 시작까지 몇 시간?", None, None),
+    ],
+)
+async def test_explicit_reference_keeps_question_intent(question, value, unit):
+    result = await solve(f"2028-02-28 15:30 기준 {question}", at=time(8))
+    assert (result.value, result.unit) == (value, unit)
+    assert result.status == ("insufficient" if value is None else "computed")
+
+
+@pytest.mark.anyio
+async def test_explicit_start_of_countdown():
+    result = await solve("2028-02-28 15:30부터 마감까지 몇 시간?")
+    assert (result.value, result.unit) == (48, "시간")
