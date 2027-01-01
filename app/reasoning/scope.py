@@ -36,6 +36,14 @@ FOLLOW_UP = re.compile(
 )
 
 
+# Only a short field request with no other subject can refer back to the
+# same notice. Preserve the boundary when another event is named.
+SAME_SUBJECT = re.compile(
+    r"(?:신청|지원|접수|제출)?(?:방법|절차|경로|링크|주소|장소|서류|면접|조건|자격|대상)"
+    r"(?:은|는|이|가|도|을|를)?(?:뭐야|뭔가요|어떻게돼|어떻게되나요|궁금해|알려줘|알려주세요|필수야)?[.?？!]*"
+)
+
+
 def _mask_titles(question: str, titles: Iterable[str]) -> str:
     """Mask literal spans while preserving the offsets used to slice the request."""
     masked = list(QUOTED.sub(lambda m: "X" * len(m[0]), question))
@@ -64,6 +72,8 @@ def clauses(question: str, *, one_target: bool, titles: Iterable[str]) -> list[s
         left = masked[start : boundary.start()].strip()
         right = masked[boundary.end() :].strip()
         if not left or not right:
+            continue
+        if one_target and SAME_SUBJECT.fullmatch(compact(right)):
             continue
         mark = boundary[0].strip()
         if mark in (",", "，"):

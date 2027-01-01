@@ -255,7 +255,7 @@ def temporal(
         and not re.search("언제|몇시|마감시각", q)
     ):
         return relative(q, today, deadline(hit, today).at.date()), None
-    if re.search("언제|마감일|마감시각|몇시|개강|종강", q):
+    if re.search("언제|마감일|마감날짜|마감시각|몇시|개강|종강", q):
         point = _endpoint(q, hit, today)
         if not point.timed and re.search("몇시|시각", q):
             raise Uncertain

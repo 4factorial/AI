@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from app.analysis.notice import CONTACT
 from app.config import AnswerMode
+from app.generation.coverage import CHECKS, needs_explanation
 from app.generation.ollama import Request
 from app.reasoning.engine import ReasonRequest, ReasonResult
 from app.retrieval.store import Evidence
@@ -81,7 +82,25 @@ def build(req: ReasonRequest, result: ReasonResult, mode: AnswerMode) -> Context
     if mode in ("adaptive", "hybrid"):
         suffix.append(TASKS[result.operation])
     if mode == "hybrid":
-        suffix.append("한 문장으로 답하고, 조건이 빠졌으면 확인을 요청한다.")
+        if needs_explanation(req, result):
+            checks = {
+                numbers[h.analysis_id]: {
+                    CHECKS[k]: v
+                    for k, v in (h.condition_checks or {}).items()
+                    if k in CHECKS
+                }
+                for h in hits
+            }
+            suffix.append(
+                "부분 판정 "
+                + encode(checks)
+                + " (학년 등 일부만 확인한 값이며 전체 자격 판정이 아니다)."
+            )
+            suffix.append(
+                "질문에 포함된 요구를 빠짐없이 답한다. 마감과 신청 방법을 함께 물으면 둘 다 적는다. 자격은 모든 필수 조건과 수치를 대조하고 가능 여부와 이유를 밝힌다. 요청한 내용 중 하나라도 미정이거나 근거가 없으면 확인 불가로 답하고 refs는 비운다."
+            )
+        else:
+            suffix.append("한 문장으로 답하고, 조건이 빠졌으면 확인을 요청한다.")
     prompt = "\n".join(
         [
             "자료 [번호,제목,유형,내용] " + encode(sources),

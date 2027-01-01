@@ -3,6 +3,7 @@
 import asyncio
 import re
 from collections.abc import Sequence
+from datetime import date
 
 from app.config import LinkingMode, RecoveryMode
 from app.reasoning.engine import (
@@ -86,6 +87,41 @@ def resolve(
         )
     ]
     return matches[0] if len(matches) == 1 else None
+
+
+async def supplement(
+    retriever: Retriever,
+    base: SearchRequest,
+    today: date,
+    names: Sequence[str],
+    initial: Sequence[Evidence],
+    aliases: bool,
+) -> dict[int, Evidence]:
+    """Search once per missing title without widening the caller's filters."""
+    board = plan_for(base).board
+    queries = [
+        SearchRequest(question=title, board=board, origin=base.origin, limit=10)
+        for title in dict.fromkeys(
+            canonical(n) if aliases else n
+            for n in names
+            if resolve(n, initial, aliases) is None
+        )
+    ]
+    results = await asyncio.gather(
+        *(retriever.search(query, today=today) for query in queries)
+    )
+    seen = {h.analysis_id for h in initial}
+    added = {}
+    for batch in results:
+        for hit in batch.hits:
+            if (
+                hit.analysis_id in seen
+                or board not in (None, hit.board)
+                or base.origin not in (None, hit.origin)
+            ):
+                continue
+            added.setdefault(hit.analysis_id, hit)
+    return added
 
 
 async def reason(
@@ -182,22 +218,9 @@ async def reason(
         )
 
     if features.supplement:
-        queries = [
-            SearchRequest(
-                question=canonical(n) if aliases else n,
-                board=plan_for(base).board,
-                origin=base.origin,
-                limit=10,
-            )
-            for n in dict.fromkeys(names)
-            if resolve(n, initial, aliases) is None
-        ]
-        results = await asyncio.gather(
-            *(retriever.search(query, today=req.today) for query in queries)
+        candidates.update(
+            await supplement(retriever, base, req.today, names, initial, aliases)
         )
-        for result in results:
-            for hit in result.hits:
-                candidates.setdefault(hit.analysis_id, hit)
 
     pool = list(candidates.values())
     if single and linking != "off":
