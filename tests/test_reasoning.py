@@ -840,3 +840,32 @@ async def test_teaching_day_count_before_numbered_field_is_not_an_end_date():
     known = await solve(q, schedule + "/ 4일 3. 학번부여: 2028-02-15")
     assert known.value == "2028-03-03"
     assert (await solve(q, schedule + "/ 4일")).status == "insufficient"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "field",
+    [
+        "담당교수: 가상교수",
+        "강의실: 본관",
+        "교재: 별도 안내",
+        "수강료: 5만원",
+        "실습장소: 미정",
+    ],
+)
+async def test_course_end_before_unrelated_bullet(field):
+    result = await solve(
+        "수업 종료는 언제야?", f"수업 기간: 2028-02-28 ~ 2028-03-01\n- {field}"
+    )
+    assert result.value == "2028-03-01"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tail", ["- 변경: 3월 4일", "- 2028-03-03", "- 연장 예정", "- 또는: 3월 5일"]
+)
+async def test_course_bullet_cannot_hide_other_end_dates(tail):
+    result = await solve(
+        "수업 종료는 언제야?", f"수업 기간: 2028-02-28 ~ 2028-03-01\n{tail}"
+    )
+    assert result.status == "insufficient"

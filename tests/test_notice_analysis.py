@@ -449,3 +449,19 @@ def test_next_section_is_not_an_alternative_deadline(extension):
 def test_extension_keeps_its_date_before_bracketed_next_field(following):
     result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 2026-12-10) {following}")
     assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "(심사 후 확정 예정)",
+        "[면접 후 검토 예정]",
+        "(선발 결과에 따라 변경 예정)",
+        "(발표 후 확정 예정)",
+        "(심사위원회 최종 의결 후 확정 예정)",
+        "[심사 결과를 종합적으로 검토한 후 확정 예정]",
+    ],
+)
+def test_conditional_note_is_not_an_independent_field(note):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 2026-12-10) {note}")
+    assert result.application_end_at is None
