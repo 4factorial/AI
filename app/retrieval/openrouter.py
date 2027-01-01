@@ -10,7 +10,7 @@ import httpx
 from app.config import Settings
 from app.generation.openrouter import RETRYABLE, retry_after
 from app.privacy import mask_text, mask_texts
-from app.providers import Encoder
+from app.providers import Encoder, run_serialized
 from app.schemas import DIMENSIONS, Vector
 
 logger = logging.getLogger("uvicorn.error")
@@ -188,8 +188,13 @@ class OpenRouterReranker:
 
 
 async def encode_texts(
-    encoder: Encoder | OpenRouterEncoder, texts: list[str]
+    encoder: Encoder | OpenRouterEncoder,
+    texts: list[str],
+    *,
+    slot: asyncio.Semaphore | None = None,
 ) -> list[Vector]:
     if isinstance(encoder, OpenRouterEncoder):
         return await encoder.encode(texts)
-    return await asyncio.to_thread(encoder.encode, texts)
+    if slot is None:  # The standalone indexing worker runs batches sequentially.
+        return await asyncio.to_thread(encoder.encode, texts)
+    return await run_serialized(slot, encoder.encode, texts)

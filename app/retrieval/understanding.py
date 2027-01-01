@@ -8,9 +8,9 @@ from threading import Lock
 
 from app.config import QueryMode
 from app.db.repository import vector_literal
-from app.providers import Encoder
+from app.providers import Encoder, run_serialized
 from app.retrieval.conditions import QueryInfo, Route, extract
-from app.retrieval.openrouter import OpenRouterEncoder, RetrievalError
+from app.retrieval.openrouter import OpenRouterEncoder
 from app.retrieval.policy import COMPARE, DOCUMENT, LIST, SearchRequest
 
 logger = logging.getLogger("uvicorn.error")
@@ -65,7 +65,14 @@ def rule_route(text: str) -> Route:
 
 
 class QueryAnalyzer:
-    def __init__(self, mode: QueryMode, encoder: Encoder | OpenRouterEncoder | None):
+    def __init__(
+        self,
+        mode: QueryMode,
+        encoder: Encoder | OpenRouterEncoder | None,
+        *,
+        encoder_slot: asyncio.Semaphore | None = None,
+    ):
+        self._encoder_slot = encoder_slot or asyncio.Semaphore(1)
         self.mode = mode
         self.encoder = encoder
         self._lock = Lock()
@@ -142,21 +149,23 @@ class QueryAnalyzer:
     async def analyze_async(
         self, request: SearchRequest, vector: list[float] | None
     ) -> QueryInfo:
-        # A cancelled first request must not leave a paid example batch running.
         if (
-            isinstance(self.encoder, OpenRouterEncoder)
+            self.encoder is not None
             and vector is not None
             and not self._examples
             and self._uses_examples(rule_route(request.question))
         ):
-            budget = self.encoder.api.settings.retrieval_timeout_seconds
             try:
-                async with asyncio.timeout(budget), self._remote_lock:
-                    if not self._examples:
-                        self._store_examples(
-                            await self.encoder.encode([t for _, t in LABELED])
-                        )
-            except (TimeoutError, RetrievalError, ValueError):
+                if isinstance(self.encoder, OpenRouterEncoder):
+                    budget = self.encoder.api.settings.retrieval_timeout_seconds
+                    async with asyncio.timeout(budget), self._remote_lock:
+                        if not self._examples:
+                            self._store_examples(
+                                await self.encoder.encode([t for _, t in LABELED])
+                            )
+                else:
+                    await run_serialized(self._encoder_slot, self._load_examples)
+            except (ImportError, RuntimeError, OSError, ValueError, TypeError):
                 vector = None
         return await asyncio.to_thread(self.analyze, request, vector)
 

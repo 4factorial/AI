@@ -398,3 +398,165 @@ def test_specific_target_precedes_generic_heading():
 def test_prize_mentioned_as_a_requirement(requirement):
     assert analyze("대상: " + requirement).target == requirement
     assert analyze("지원대상: " + requirement).target == requirement
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "또는 12월 10일",
+        "(12월 10일까지 연장) 또는 12월 11일",
+        "(12월 10일까지 연장 예정)",
+    ],
+)
+def test_conflicting_deadline_is_not_exposed_in_notice_fields(suffix):
+    result = analyze("신청 기간: 12월 2일 ~ 12월 8일 " + suffix)
+    assert result.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "extension",
+    [
+        "(연장: 12월 10일) 또는 12월 11일",
+        "[연장: 12월 10일] 혹은 11일",
+        "(연장: 12월 10일까지) 아니면 12월 12일",
+        "(연장: 12월 10일) (총 9일간) 또는 12월 12일",
+        "(연장: 12월 10일) 재연장: 12월 12일",
+        "(연장: 12월 10일) (기간 재연장: 12월 12일)",
+        "(연장: 12월 10일 12:00) 또는 15:00",
+    ],
+)
+def test_prefix_extension_does_not_hide_an_alternative(extension):
+    result = analyze("신청 기간: 12월 2일 ~ 12월 8일 " + extension)
+    assert result.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "extension",
+    [
+        "(연장: 12월 10일) - 신청방법: 온라인",
+        "[연장: 12월 10일] 면접: 12월 12일",
+        "(12월 10일로 연장) - 제출처: 교학팀",
+    ],
+)
+def test_next_section_is_not_an_alternative_deadline(extension):
+    result = analyze("신청 기간: 12월 2일 ~ 12월 8일 " + extension)
+    assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize(
+    "following", ["(면접: 12월 12일)", "[발표: 12월 13일]", "· (시험: 12월 15일)"]
+)
+def test_extension_keeps_its_date_before_bracketed_next_field(following):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 2026-12-10) {following}")
+    assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "(심사 후 확정 예정)",
+        "[면접 후 검토 예정]",
+        "(선발 결과에 따라 변경 예정)",
+        "(발표 후 확정 예정)",
+        "(심사위원회 최종 의결 후 확정 예정)",
+        "[심사 결과를 종합적으로 검토한 후 확정 예정]",
+    ],
+)
+def test_conditional_note_is_not_an_independent_field(note):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 2026-12-10) {note}")
+    assert result.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "대학 추천기한: 2026-12-12",
+        "- 소속대학 추천 마감일: 2026-12-12",
+        "(대학 추천자 명단 제출기한: 2026-12-12)",
+        "추천 대상자 명단 제출 마감: 2026-12-12",
+        "학교 추천 공문 제출기한 2026-12-12",
+    ],
+)
+def test_extended_student_deadline_is_independent_of_admin(field):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 2026-12-10)\n{field}")
+    assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize("label", ["개강일", "수업 종료일", "등록금 납부기한"])
+def test_course_or_payment_date_does_not_change_extended_deadline(label):
+    result = analyze(
+        f"신청기간: 12월 2일 ~ 12월 8일 (연장: 12월 10일)\n{label}: 12월 12일"
+    )
+    assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "clock"),
+    [
+        ("- 종료일: 2026-12-08", "00:00"),
+        ("- 종료일: 2026-12-08 15:30", "15:30"),
+        ("- 신청 종료일: 2026-12-08 15:30", "15:30"),
+        ("- 시작일: 12월 2일\n- 종료일: 12월 8일", "00:00"),
+    ],
+)
+def test_repeated_application_dates_can_add_a_clock(suffix, clock):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08\n{suffix}")
+    assert result.application_start_at.date() == date(2026, 12, 2)
+    assert result.application_end_at.isoformat() == f"2026-12-08T{clock}:00+09:00"
+    assert result.application_end_has_time == (clock != "00:00")
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "시작일: 2026-12-01",
+        "종료일: 12월 9일",
+        "종료일: 12월 8일 15:00",
+        "종료일: 12월 8일 또는 12월 9일",
+    ],
+)
+def test_conflicting_application_date_or_clock_withheld(suffix):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 16:00\n- {suffix}")
+    assert result.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "수업 종료 후 확정 예정",
+        "강의 시작 후 확정 예정",
+        "종강 후 검토 예정",
+        "면접 일정에 따라 변경 예정",
+    ],
+)
+def test_event_in_condition_does_not_hide_unconfirmed_extension(note):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 2026-12-10) ({note})")
+    assert result.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    ["수업 종료일: 12월 20일", "수업 기간: 12월 12일~12월 20일", "종강: 12월 20일"],
+)
+def test_following_course_fields_do_not_change_repeated_application_dates(schedule):
+    result = analyze(
+        f"신청기간: 12월 2일~12월 8일 (연장: 12월 10일)\n- 종료일: 12월 10일\n- {schedule}\n- 종료일: 12월 20일"
+    )
+    assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize("marker", ["2.", "3)", "(2)", "가.", "②", "[3]"])
+def test_numbered_course_field_preserves_extended_deadline(marker):
+    result = analyze(
+        f"신청기간: 2026-12-02~2026-12-08 (연장: 12월 10일)\n{marker} 수업기간: 12월 12일~12월 20일"
+    )
+    assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ["2. (수업 종료 후 확정 예정)", "(수업 종료 후 확정 예정)", "또는 12.12", "12.12"],
+)
+def test_heading_markers_do_not_hide_conditions_or_alternatives(tail):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 12월 10일)\n{tail}")
+    assert result.application_end_at is None

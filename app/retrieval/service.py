@@ -1,6 +1,5 @@
 import asyncio
 import logging
-from contextvars import copy_context
 from datetime import date, datetime
 from math import isfinite
 from time import monotonic
@@ -10,7 +9,7 @@ from app.analysis.dates import KST
 from app.config import QueryMode
 from app.db.pool import Database
 from app.db.repository import vector_literal
-from app.providers import Encoder
+from app.providers import Encoder, run_serialized
 from app.retrieval.bm25 import BM25
 from app.retrieval.conditions import QueryInfo, check
 from app.retrieval.openrouter import (
@@ -52,8 +51,12 @@ class Retriever:
         candidates: int = 20,
         query_mode: QueryMode = "off",
         adaptive_candidates: int | None = None,
+        encoder_slot: asyncio.Semaphore | None = None,
     ):
-        self.analyzer = QueryAnalyzer(query_mode, encoder)
+        self._encoder_slot = encoder_slot or asyncio.Semaphore(1)
+        self.analyzer = QueryAnalyzer(
+            query_mode, encoder, encoder_slot=self._encoder_slot
+        )
         self.reranker = reranker
         self.mode = mode
         self.candidates = candidates
@@ -61,19 +64,34 @@ class Retriever:
         self.database = database
         self.encoder = encoder
         self.ttl = ttl
-        self._lock = asyncio.Lock()
+        self._building: asyncio.Task[BM25] | None = None
         self._rerank_slot = asyncio.Semaphore(1)
         self._index: BM25 | None = None
         self._expires = 0.0
 
+    async def _build_index(self) -> BM25:
+        async with self.database.repository() as repo:
+            chunks = await index_chunks(repo)
+        index = await asyncio.to_thread(BM25, chunks)
+        self._index = index
+        self._expires = monotonic() + self.ttl
+        return index
+
+    def _build_finished(self, task: asyncio.Task[BM25]) -> None:
+        if self._building is task:
+            self._building = None
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.warning("BM25 build failed type=%s", type(error).__name__)
+
     async def _keywords(self) -> BM25:
-        async with self._lock:
-            if self._index is None or monotonic() >= self._expires:
-                async with self.database.repository() as repo:
-                    chunks = await index_chunks(repo)
-                self._index = await asyncio.to_thread(BM25, chunks)
-                self._expires = monotonic() + self.ttl
+        if self._index is not None and monotonic() < self._expires:
             return self._index
+        # No await between checking and publishing the task. A request timeout
+        # must not cancel the shared load, construction or cache publication.
+        if self._building is None or self._building.done():
+            self._building = asyncio.create_task(self._build_index())
+            self._building.add_done_callback(self._build_finished)
+        return await asyncio.shield(self._building)
 
     async def search(
         self, request: SearchRequest, *, today: date | None = None
@@ -82,7 +100,9 @@ class Retriever:
         vector = None
         if self.encoder is not None:
             try:
-                vectors = await encode_texts(self.encoder, [request.question])
+                vectors = await encode_texts(
+                    self.encoder, [request.question], slot=self._encoder_slot
+                )
                 (vector,) = vectors
                 vector_literal(vector)
             except RetrievalError:
@@ -172,30 +192,9 @@ class Retriever:
             budget = self.reranker.api.settings.retrieval_timeout_seconds
             async with asyncio.timeout(budget), self._rerank_slot:
                 return await self.reranker.score(question, [h.body for h in hits])
-        # Wait on the event loop, not inside a worker shared with BM25 and encoding.
-        loop = asyncio.get_running_loop()
-        await self._rerank_slot.acquire()
-        try:
-            job = loop.run_in_executor(
-                None,
-                copy_context().run,
-                self.reranker.score,
-                question,
-                [h.body for h in hits],
-            )
-        except BaseException:
-            self._rerank_slot.release()
-            raise
-
-        # Cancelling a search cannot stop synchronous inference. Only the worker's
-        # completion may admit the next job, even after its caller has gone away.
-        job.add_done_callback(self._rerank_finished)
-        return await asyncio.shield(job)
-
-    def _rerank_finished(self, job: asyncio.Future[list[float]]) -> None:
-        self._rerank_slot.release()
-        if not job.cancelled():
-            job.exception()  # Observe failures even when the caller was cancelled.
+        return await run_serialized(
+            self._rerank_slot, self.reranker.score, question, [h.body for h in hits]
+        )
 
     def _enabled(self, plan: Plan) -> bool:
         return self.mode == "fixed" or (

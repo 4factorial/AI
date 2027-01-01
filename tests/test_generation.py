@@ -775,3 +775,51 @@ async def test_today_range_is_still_a_countdown(separator):
         f"「별빛 연수」 오늘{separator}신청 마감까지 총 며칠이야?", TODAY
     )
     assert r.answer == "2일 남았습니다."
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("2028-02-28 15:30 기준 신청 시작부터 마감까지 며칠?", "3일입니다."),
+        ("2028-02-29 12:00 기준 접수 시작일과 마감일 사이 며칠?", "1일입니다."),
+        ("2028-02-29 12:00 기준 신청 시작~마감까지 양끝 포함 며칠?", "3일입니다."),
+        ("2028-02-29 12:00 기준 신청 시작부터 마감까지 몇 분?", "3,270분입니다."),
+        (
+            "2028-02-29 12:00 기준 신청 시작부터 마감까지 몇 시간 몇 분?",
+            "54시간 30분입니다.",
+        ),
+        ("2028-02-29 12:00 기준 마감까지 몇 시간 몇 분?", "27시간 30분 남았습니다."),
+        ("2028-03-01 15:50 기준 마감까지 몇 시간 몇 분?", "0시간 20분 지났습니다."),
+        ("2028-02-28 15:30부터 마감까지 몇 시간?", "48시간 남았습니다."),
+        ("2028-02-28 15:30부터 마감까지 양끝 포함 며칠?", "3일입니다."),
+        ("2028-02-28 15:30부터 마감까지 양끝 제외 며칠?", "1일입니다."),
+    ],
+)
+async def test_reference_and_period_have_separate_roles(question, expected):
+    hit = notice().model_copy(
+        update={"body": "신청 기간: 2028-02-28 09:00 ~ 2028-03-01 15:30"}
+    )
+    svc = AnswerService(
+        Mock(search=AsyncMock(return_value=Mock(hits=[hit]))),
+        config(answer_mode="hybrid"),
+        fake_model(),
+    )
+    out = await svc.answer(f"「별빛 연수」 {question}", TODAY)
+    assert out.answer == expected and out.notice_ids == [71]
+
+
+@pytest.mark.anyio
+async def test_uncertain_extension_cannot_be_used_for_countdown():
+    hit = notice().model_copy(
+        update={
+            "body": "신청 기간: 2028-02-28 ~ 2028-03-01 (연장: 2028-03-03) 또는 2028-03-04"
+        }
+    )
+    svc = AnswerService(
+        Mock(search=AsyncMock(return_value=Mock(hits=[hit]))),
+        config(answer_mode="hybrid"),
+        fake_model(),
+    )
+    out = await svc.answer("「별빛 연수」 신청 마감까지 며칠?", TODAY)
+    assert not out.notice_ids and "확인" in out.answer

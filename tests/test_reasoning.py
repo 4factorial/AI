@@ -766,3 +766,179 @@ async def test_ambiguous_inclusion_does_not_compute():
 async def test_explicit_count_from_today():
     assert (await solve("오늘부터 신청 마감까지 양끝 포함 며칠?")).value == 2
     assert (await solve("오늘부터 신청 마감까지 양끝 제외 며칠?")).value == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tail", ["또는 2028-03-03", "혹은 3월 4일", "변경 예정", "또는 17:00"]
+)
+async def test_alternative_deadline_does_not_become_a_fact(tail):
+    res = await solve("접수 마감은 언제?", f"{WINDOW} {tail}")
+    assert res.status == "insufficient"
+    assert res.value is None and not res.selected_ids
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("heading", ["신청방법", "제출처", "신청양식"])
+async def test_bullet_after_deadline_starts_another_field(heading):
+    result = await solve("접수 마감은 언제?", f"{WINDOW}까지\n- {heading}: 별첨 참고")
+    assert result.value == "2028-03-01T15:30:00+09:00"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("question", "value", "unit"),
+    [
+        ("마감은 언제야?", "2028-03-01T15:30:00+09:00", None),
+        ("마감은 몇 시야?", "2028-03-01T15:30:00+09:00", None),
+        ("신청 시작은 언제야?", "2028-02-28T09:00:00+09:00", None),
+        ("마감까지 며칠 남았어?", 2, "일"),
+        ("마감까지 몇 시간 남았어?", 48, "시간"),
+        ("마감까지 몇 분 남았어?", 2880, "분"),
+        ("접수 시작까지 몇 분?", -390, "분"),
+        ("접수 시작까지 몇 시간?", None, None),
+    ],
+)
+async def test_explicit_reference_keeps_question_intent(question, value, unit):
+    result = await solve(f"2028-02-28 15:30 기준 {question}", at=time(8))
+    assert (result.value, result.unit) == (value, unit)
+    assert result.status == ("insufficient" if value is None else "computed")
+
+
+@pytest.mark.anyio
+async def test_explicit_start_of_countdown():
+    result = await solve("2028-02-28 15:30부터 마감까지 몇 시간?")
+    assert (result.value, result.unit) == (48, "시간")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tail", ["또는 2028-03-02 15:30", "(혹은 3월 2일)", " / 2일", "변경 예정"]
+)
+@pytest.mark.parametrize("unit", ["며칠", "몇 시간", "몇 분"])
+async def test_ambiguous_course_does_not_supply_duration(tail, unit):
+    result = await solve(
+        f"수업 시작부터 종료까지 {unit}?",
+        f"수업 기간: 2028-02-28 09:00 ~ 2028-03-01 15:00 {tail}",
+    )
+    assert result.status == "insufficient" and result.value is None
+
+
+@pytest.mark.anyio
+async def test_course_minutes_before_separate_interview():
+    result = await solve(
+        "수업 시작부터 종료까지 몇 분?",
+        "수업 기간: 2028-02-28 09:00 ~ 2028-03-01 15:30 (면접: 2028-02-25)",
+    )
+    assert (result.value, result.unit) == (3270, "분")
+
+
+@pytest.mark.anyio
+async def test_teaching_day_count_before_numbered_field_is_not_an_end_date():
+    schedule = "수업 기간: 2028-02-28(월) ~ 2028-03-03(금)"
+    q = "수업 종료는 언제야?"
+    known = await solve(q, schedule + "/ 4일 3. 학번부여: 2028-02-15")
+    assert known.value == "2028-03-03"
+    assert (await solve(q, schedule + "/ 4일")).status == "insufficient"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "field",
+    [
+        "담당교수: 가상교수",
+        "강의실: 본관",
+        "교재: 별도 안내",
+        "수강료: 5만원",
+        "실습장소: 미정",
+    ],
+)
+async def test_course_end_before_unrelated_bullet(field):
+    result = await solve(
+        "수업 종료는 언제야?", f"수업 기간: 2028-02-28 ~ 2028-03-01\n- {field}"
+    )
+    assert result.value == "2028-03-01"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tail", ["- 변경: 3월 4일", "- 2028-03-03", "- 연장 예정", "- 또는: 3월 5일"]
+)
+async def test_course_bullet_cannot_hide_other_end_dates(tail):
+    result = await solve(
+        "수업 종료는 언제야?", f"수업 기간: 2028-02-28 ~ 2028-03-01\n{tail}"
+    )
+    assert result.status == "insufficient"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "field", ["- 종료일", "종강", "· 수업 종료일", "강의 종료 시각", "- 개강일"]
+)
+@pytest.mark.parametrize(
+    "question", ["수업 종료는 언제야?", "수업 시작부터 종료까지 며칠?"]
+)
+async def test_course_schedule_rejects_conflicting_endpoint_fields(field, question):
+    result = await solve(
+        question, f"수업 기간: 2028-02-28 ~ 2028-03-01\n{field}: 2028-03-04"
+    )
+    assert result.status == "insufficient" and result.value is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ("종료일: 2028-03-01", "2028-03-01"),
+        ("종강: 3월 1일", "2028-03-01"),
+        ("신청 종료일: 2028-02-25", "2028-03-01"),
+        ("담당교수: 가상교수\n- 종료일: 2028-03-04", None),
+        ("시작일: 2028-02-28\n- 종강일: 2028-03-04", None),
+    ],
+)
+async def test_repeated_course_end_must_agree_even_after_metadata(extra, expected):
+    result = await solve(
+        "수업 종료는 언제야?", f"수업 기간: 2028-02-28 ~ 2028-03-01\n- {extra}"
+    )
+    assert result.value == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "수업 기간: 2028-02-28 ~ 2028-03-01\n- 종강: 2028-03-01 15:30",
+            "2028-03-01T15:30:00+09:00",
+        ),
+        (
+            "수업 기간: 2028-02-28 ~ 2028-03-01 15:30\n- 종강일: 2028-03-01",
+            "2028-03-01T15:30:00+09:00",
+        ),
+        ("수업 기간: 2028-02-28 ~ 2028-03-01 15:30\n- 종강일: 2028-03-01 16:00", None),
+        (
+            "수업 기간: 2028-02-28 ~ 2028-03-01\n- 종강: 2028-03-01 15:30\n- 종료일: 2028-03-01 16:30",
+            None,
+        ),
+        (
+            "신청기간: 2028-02-01~2028-02-05\n- 종료일: 2028-02-05\n수업 기간: 2028-02-28 ~ 2028-03-01",
+            "2028-03-01",
+        ),
+        (
+            "수업 기간: 2028-02-28 ~ 2028-03-01\n등록 안내 가. 기간: 2028-02-01~2028-02-03",
+            "2028-03-01",
+        ),
+    ],
+)
+async def test_course_dates_merge_only_consistent_fields(body, expected):
+    result = await solve("수업 종료는 언제야?", body)
+    assert result.value == expected
+
+
+@pytest.mark.anyio
+async def test_pending_course_event_cannot_confirm_a_deadline():
+    result = await solve(
+        "신청 마감은 언제야?",
+        "신청기간: 2028-02-23~2028-02-28 (연장: 2028-03-03) (수업 종료 후 확정 예정)",
+    )
+    assert result.status == "insufficient" and result.value is None

@@ -6,8 +6,16 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from fractions import Fraction
 
-from app.analysis.dates import KST, Point, Window, application_window, parse_window
+from app.analysis.dates import (
+    KST,
+    Point,
+    Window,
+    application_window,
+    merge_bound,
+    parse_window,
+)
 from app.analysis.dates import compact as date_text
+from app.analysis.dates import resolve as resolve_point
 from app.retrieval.store import Evidence
 
 type Value = int | str | bool
@@ -30,27 +38,69 @@ def window(hit: Evidence, today: date) -> Window:
         compact(body),
     ):
         raise Uncertain
-    result = application_window(body, today)
+    result = application_window(body, today, strict=True)
     if not result or not any(result):
         raise Uncertain
     return result
 
 
+# Split explicit date headings before parsing the course range. Unlike an
+# unrelated field, a repeated start/end must agree with the range itself.
+SCHEDULE_FIELD = re.compile(
+    r"[-–—•▪●○▶■(\[]?(?:(?P<subject>수업|교육|강의|수학|신청|지원|접수|제출|등록|모집)|(?<![가-힣]))"
+    r"(?P<which>기간|시작|개강|개시|종료|종강|끝)(?:일시|일자|일|날짜|시각|시간)?(?:[:：]|(?=\d))"
+)
+
+
 def course(hit: Evidence, today: date) -> tuple[Point, Point]:
     # Course dates and application dates are independent fields.
-    rows = set()
+    starts, ends = set(), set()
     text = date_text(hit.body)
-    for m in re.finditer(r"(?:수업|강의|수학|교육)기간[:：]?(?=20\d{2}[./년-])", text):
-        try:
-            start, end = parse_window("기간", text[m.end() : m.end() + 100], today)
-        except ValueError as exc:
-            raise Uncertain from exc
+    # Course notices can append a teaching-day count after the weekday.
+    # Require a numbered field next, so a bare "/ 15일" stays ambiguous.
+    text = re.sub(
+        r"(?<=[월화수목금토일]\))/\d{1,3}일(?=\d{1,2}[.)][가-힣]+:)", "", text
+    )
+    fields = list(SCHEDULE_FIELD.finditer(text))
+    repeated = []
+    in_course = False
+    try:
+        for i, field in enumerate(fields):
+            if field["subject"]:
+                in_course = field["subject"] in ("수업", "교육", "강의", "수학")
+            elif field["which"] == "기간":
+                in_course = (
+                    False  # A bare period may belong to registration or payment.
+                )
+            elif field["which"] in ("개강", "종강"):
+                in_course = True
+            if not in_course:
+                continue
+            stop = fields[i + 1].start() if i + 1 < len(fields) else len(text)
+            value = text[field.end() : min(stop, field.end() + 100)]
+            if field["which"] != "기간":
+                repeated.append((field["which"], value))
+                continue
+            if not re.match(r"20\d{2}[./년-]", value):
+                continue
+            start, end = parse_window("기간", value, today, strict=True)
+            if not start or not end:
+                raise Uncertain
+            starts.add(start)
+            ends.add(end)
+        start, end = resolve_point(starts), resolve_point(ends)
         if not start or not end:
             raise Uncertain
-        rows.add((start, end))
-    if len(rows) != 1:
-        raise Uncertain
-    return rows.pop()
+        for which, value in repeated:
+            if which in ("시작", "개강", "개시"):
+                start = merge_bound(start, value)
+            else:
+                end = merge_bound(end, value)
+        if start.timed and end.timed and start.at > end.at:
+            raise Uncertain
+        return start, end
+    except ValueError as exc:
+        raise Uncertain from exc
 
 
 def deadline(hit: Evidence, today: date) -> Point:
@@ -193,6 +243,15 @@ class Period:
     qualifiers: frozenset[str]
 
 
+def _reference_start(left: str) -> bool:
+    # "15:30부터" starts a countdown. In "15:30 기준 신청 시작부터"
+    # the explicit event after the timestamp supplies the start instead.
+    if left.endswith(("오늘", "지금", "현재")):
+        return True
+    stamp = STAMP.search(left)
+    return stamp is not None and left[stamp.end() :] in ("", "기준", "기준으로", "시점")
+
+
 def period_query(q: str) -> Period | None:
     """Share interval semantics between day calculation and answer rendering."""
     qualifiers = frozenset(
@@ -209,7 +268,7 @@ def period_query(q: str) -> Period | None:
     pair = bounds or between
     if pair:
         left, right = pair.groups()
-        if left.endswith(("오늘", "지금", "현재")) and not qualifiers:
+        if not qualifiers and _reference_start(left):
             return None
         return Period(text, (left, right), bool(bounds), qualifiers)
     if "기간" in text and not (
@@ -219,15 +278,14 @@ def period_query(q: str) -> Period | None:
     return None
 
 
-def _period_days(q: str, hit: Evidence, today: date) -> int | None:
-    period = period_query(q)
-    if period is None:
-        return None
+def _period_value(
+    period: Period, q: str, hit: Evidence, today: date
+) -> tuple[int, str]:
     qualifiers = period.qualifiers
     excluded = 0
     if period.endpoints:
         left, right = period.endpoints
-        if left.endswith(("오늘", "지금", "현재")):
+        if _reference_start(left):
             start = Point(datetime.combine(today, time(), tzinfo=KST), False)
         else:
             start = _endpoint(left, hit, today)
@@ -240,39 +298,52 @@ def _period_days(q: str, hit: Evidence, today: date) -> int | None:
         raise Uncertain
     if start.timed and end.timed and end.at < start.at:
         raise Uncertain
+    if "몇분" in q or "몇시간" in q:
+        if (
+            qualifiers
+            or excluded
+            or not start.timed
+            or not end.timed
+            or start.daily_close is not None
+            or end.daily_close is not None
+        ):
+            raise Uncertain
+        return _elapsed(q, start.at, end.at)
     # Count relative to the named dates, honoring explicit inclusion first.
     if "제외" in qualifiers or (not qualifiers and not include_default):
         excluded = 2
-    return max(0, (end.at.date() - start.at.date()).days + 1 - excluded)
+    return max(0, (end.at.date() - start.at.date()).days + 1 - excluded), "일"
+
+
+def _elapsed(q: str, start: datetime, end: datetime) -> tuple[int, str]:
+    seconds = (end - start) // timedelta(seconds=1)
+    size, unit = (3600, "시간") if "몇시간" in q and "몇분" not in q else (60, "분")
+    if seconds % size:
+        raise Uncertain
+    return seconds // size, unit
 
 
 def temporal(
     q: str, hit: Evidence, today: date, at: time | None
 ) -> tuple[Value, str | None]:
     ref = reference(q)
-    if ref and re.search("마감|시한|지각|시작|개강|종강", q):
-        point = _endpoint(q, hit, today)
-        if not point.timed or point.at.second:
-            raise Uncertain
-        return (point.at - ref) // timedelta(minutes=1), "분"
-    if re.search("며칠|몇일|몇분|몇시간", q):
-        days = _period_days(q, hit, today)
-        if days is not None:
-            if "몇분" in q or "몇시간" in q:
-                raise Uncertain
-            return days, "일"
+    if ref is not None:
+        today, at = ref.date(), ref.time()
+    # An explicit timestamp sets the clock. Only a difference question without
+    # a requested unit defaults to minutes (including signed late submissions).
+    difference = ref is not None and re.search(
+        "차이|지각|초과한시간|얼마나남|남은시간", q
+    )
+    if re.search("며칠|몇일|몇분|몇시간", q) or difference:
+        period = period_query(q)
+        if period is not None:
+            return _period_value(period, q, hit, today)
         point = _endpoint(q, hit, today)
         if re.search("며칠|몇일", q):
             return (point.at.date() - today).days, "일"
         if not point.timed or at is None:
             raise Uncertain
-        seconds = (point.at - datetime.combine(today, at, tzinfo=KST)) // timedelta(
-            seconds=1
-        )
-        size, unit = (3600, "시간") if "몇시간" in q else (60, "분")
-        if seconds % size:
-            raise Uncertain
-        return seconds // size, unit
+        return _elapsed(q, datetime.combine(today, at, tzinfo=KST), point.at)
     if (
         re.search("어제|내일|모레|이번주|다음주|지난주|오늘마감", q)
         and "마감" in q

@@ -121,14 +121,17 @@ def render(req: ReasonRequest, result: ReasonResult) -> RagResult | None:
             "closed": "신청이 마감됐습니다.",
             "upcoming": "신청 시작 전입니다.",
         }[value]
-    elif (
-        isinstance(value, int)
-        and result.operation == "date"
-        and (unit != "일" or period_query(compact(question)) is None)
-    ):
-        text = f"{display(abs(value), unit)} " + (
-            "지났습니다." if value < 0 else "남았습니다."
-        )
+    elif isinstance(value, int) and result.operation == "date":
+        q = compact(question)
+        if unit == "분" and "몇시간" in q and "몇분" in q:
+            hours, minutes = divmod(abs(value), 60)
+            amount = f"{hours:,}시간 {minutes}분"
+        else:
+            amount = display(abs(value), unit)
+        if period_query(q) is not None:
+            text = f"{amount}입니다."
+        else:
+            text = f"{amount} " + ("지났습니다." if value < 0 else "남았습니다.")
     elif value is not None:
         text = f"{display(value, unit)}입니다."
     else:

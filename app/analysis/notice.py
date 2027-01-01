@@ -170,7 +170,10 @@ def analyze_notice(notice: NoticeText) -> NoticeAnalysis:
     start, end = EMPTY
     for source in (body, title, extra):
         window = application_window(
-            source, notice.posted_date, course_registration=category == "수강"
+            source,
+            notice.posted_date,
+            course_registration=category == "수강",
+            strict=True,
         )
         if window is not None:
             start, end = window

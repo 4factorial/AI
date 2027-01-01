@@ -104,9 +104,38 @@ ADMIN_PREFIX = re.compile(
     r"(?:추천|공문|서류보완|선발자|합격자|상담|취소|변경)"
     r"(?:대상자|서류|명단|공문|대학|서|자|[()·:/])*$"
 )
+# Whitespace is removed before parsing. A noun alone (e.g. "심사" in
+# "심사 후 확정 예정") is not enough to end a deadline field.
+# Use the marker only for heading recognition. Never strip a numeric
+# prefix from the text that is checked for a second date or a condition.
+FIELD_PREFIX = (
+    r"^(?:까지)?[.,/·;:※]*[-–—•▪●○▶■]?"
+    r"(?:(?:\d{1,2}|[가나다라마바사아자차카타파하])[.)]|[(\[]\d{1,2}[)\]]|[①-⑳]|"
+    r"\d{1,2}(?=수업|교육|강의|면접|시험|발표|심사|행사))?[(\[]?"
+)
+FIELD = re.compile(FIELD_PREFIX + r"(?P<label>[가-힣A-Za-z·]{1,24})[:：]")
+# Administrative submissions have a separate deadline from student applications.
+ADMIN_SCHEDULE = re.compile(
+    FIELD_PREFIX + r"(?:(?:소속|각)?대학(?:별)?|학교|기관|학과)?"
+    r"(?:추천|공문)(?:자|대상자|명단|공문|서류|대학|서|제출|발송|회신)*"
+    r"(?:마감|기한|기간|일시|일자)(?:일시|일)?(?=[:：]|\d)"
+)
 NEXT_SECTION = re.compile(
-    r"^(?:까지)?[,/·;]*(?:(?:행사|교육|강의|수업|발표|면접|심사|시험|납부|발대식|선발|결과|합격자|합격)"
-    r"|(?:소속|각)?대학|추천|공문|신청방법|접수방법|문의|장소|대상|유의사항)"
+    FIELD_PREFIX + r"(?:"
+    r"(?:행사|교육|강의|수업|발표|면접|심사|시험|납부|발대식|선발|결과|합격자|합격)"
+    r"(?:일시|일정|일자|일|기간|발표)?(?=[:：]|\d)"
+    r"|(?:개강|종강|(?:수업|교육|강의|수학)(?:시작|종료)|(?:등록금)?납부기한)"
+    r"(?:일시|일자|일|시간|시각)?(?=[:：]|\d)"
+    r"|신청방법|접수방법|제출처|신청양식|제출양식|문의|장소|유의사항|담당교수|강의실)"
+)
+# An unqualified bound belongs to its own schedule, not the next one.
+REPEATED_BOUND = re.compile(
+    r"[-–—•▪●○▶■(\[]?(?<![가-힣])(?P<which>시작|개시|종료|끝)"
+    r"(?:일시|일자|일|날짜|시각|시간)?(?:[:：]|(?=\d))"
+)
+OTHER_SCHEDULE = re.compile(
+    r"(?:(?:수업|교육|수학|강의|시험|행사|면접)(?:시작|종료|기간|일정)|개강|종강)"
+    r"(?:일시|일자|일|날짜|시각|시간)?(?=[:：]|\d)"
 )
 EXTENSION = re.compile(
     r"^(?:까지)?[,./※]*(?:[(\[])?(?:기한|기간|마감일)?(?:연장(?:후|기한|마감)?[:：]?|"
@@ -114,9 +143,33 @@ EXTENSION = re.compile(
 )
 
 
-def _skip_duration(tail: str) -> str:
-    """Consume a duration before interpreting amendments or alternatives."""
-    note = re.compile(r"^(?:까지)?[.,/·;:※]*[(\[]?(?:총)?\d+일간[)\]]?[.,/·;:※]*")
+def _next_section(tail: str) -> bool:
+    heading = re.sub(FIELD_PREFIX, "", tail, count=1)
+    if (
+        ADMIN_SCHEDULE.match(tail)
+        or LABEL.match(heading)
+        or OTHER_SCHEDULE.match(heading)
+    ):
+        return True
+    if NEXT_SECTION.match(tail):
+        return True
+    field = FIELD.match(tail)
+    if not field or re.search(
+        r"또는|혹은|아니면|대안|연장|변경|정정|미정|취소|검토|확정|예정|마감|기한|시작|개강|개시|종료|종강|끝",
+        field["label"],
+    ):
+        return False
+    # Unknown metadata fields may follow a bullet, but a date or time in an
+    # unrecognized field is not sufficient evidence of a separate schedule.
+    value = tail[field.end() :]
+    return not (DAY.match(value) or SHORT_DAY.match(value) or CLOCK.match(value))
+
+
+def _skip_date_notes(tail: str) -> str:
+    """Skip closing delimiters and duration notes, never a following date."""
+    note = re.compile(
+        r"^(?:까지)?(?:[)\]]+|[.,/·;:※]*[(\[]?(?:총)?\d+일간[)\]]?[.,/·;:※]*)"
+    )
     while match := note.match(tail):
         tail = tail[match.end() :]
     return tail
@@ -124,12 +177,25 @@ def _skip_duration(tail: str) -> str:
 
 def _check_closing_tail(tail: str) -> None:
     """Do not select a date if its own field still offers alternatives."""
-    if NEXT_SECTION.match(tail):
+    if _next_section(tail):
         return
+    # Check the entire qualifying note, stopping before another field.
+    prefix = re.match(FIELD_PREFIX, tail)
+    if (
+        prefix
+        and prefix[0].endswith(("(", "["))
+        and re.search(
+            r"후확정|(?:변경|확정|연장|취소|검토)예정|미확정|연장검토|기한미정",
+            re.split(r"[()\[\]]", tail[prefix.end() :], maxsplit=1)[0],
+        )
+    ):
+        raise ValueError("conditional deadline")
     rest = tail.removeprefix("까지").lstrip(".,/·;:([※")
     if (
         re.match(
-            r"또는|혹은|및(?=\d)|아니면|미정|변경예정|or(?=\d)", rest, re.IGNORECASE
+            r"또는|혹은|및(?=\d)|아니면|미정|변경예정|(?:기한|기간|마감일)?재연장|or(?=\d)",
+            rest,
+            re.IGNORECASE,
         )
         or EXTENSION.match(rest)
         or AMENDMENT.match(rest)
@@ -144,7 +210,7 @@ def _check_closing_tail(tail: str) -> None:
 def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
     """Only an explicit, later replacement can supersede a deadline."""
     if strict:
-        tail = _skip_duration(tail)
+        tail = _skip_date_notes(tail)
     if AMENDMENT.match(tail):
         raise ValueError("ambiguous amendment")
     marker = EXTENSION.match(tail)
@@ -157,14 +223,16 @@ def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
         raise ValueError("missing extension date")
     new, remaining = point(value, old.at.date(), old)
     if strict:
-        remaining = _skip_duration(remaining)
+        # In "(1월 5일까지 연장)" the suffix completes the replacement date.
+        remaining = re.sub(r"^(?:까지|로서|로)연장", "", remaining)
+        remaining = _skip_date_notes(remaining)
         _check_closing_tail(remaining)
     if new.at.date() < old.at.date() or (
         new.at.date() == old.at.date()
         and not (new.timed and old.timed and new.at > old.at)
     ):
         raise ValueError("extension must be later")
-    if not NEXT_SECTION.match(remaining) and (
+    if not _next_section(remaining) and (
         DAY.search(remaining.split(")", 1)[0][:32])
         or re.search(r"예정|검토|미정|취소|불가", remaining[:12])
     ):
@@ -216,7 +284,7 @@ def parse_window(
         ):
             raise ValueError("reverse range")
         if (
-            not NEXT_SECTION.match(rest)
+            not _next_section(rest)
             and re.match(r"[,/]|및\d|[~∼～]\d", rest)
             and DAY.search(rest[:16])
             and not EXTENSION.match(rest)
@@ -246,6 +314,45 @@ def resolve(points: set[Point]) -> Point | None:
     return next(iter(timed or points))
 
 
+def merge_bound(expected: Point, value: str) -> Point:
+    """A matching label may add a clock, but cannot replace a known date/time."""
+    if CLOCK.match(value) or SHORT_DAY.match(value):
+        actual, tail = point(value, expected.at.date(), Point(expected.at, True))
+        _check_closing_tail(_skip_date_notes(tail))
+    else:
+        _, actual = parse_window("마감", value, expected.at.date(), strict=True)
+    if actual is None:
+        raise ValueError("missing repeated endpoint")
+    merged = resolve({expected, actual})
+    assert merged is not None
+    return merged
+
+
+def _application_field(label: str, value: str, posted: date, strict: bool) -> Window:
+    if not strict:
+        return parse_window(label, value, posted)
+    # Limit only the scope of repeated labels. The parser still needs the
+    # full tail to distinguish a separate event from a conditional extension.
+    other = OTHER_SCHEDULE.search(value)
+    limit = other.start() if other else len(value)
+    fields = list(REPEATED_BOUND.finditer(value, 0, limit))
+    if not fields:
+        return parse_window(label, value, posted, strict=True)
+    start, end = parse_window(label, value[: fields[0].start()], posted, strict=True)
+    for i, field in enumerate(fields):
+        stop = fields[i + 1].start() if i + 1 < len(fields) else len(value)
+        detail = value[field.end() : stop]
+        if field["which"] in ("시작", "개시"):
+            if start is None:
+                raise ValueError("missing opening date")
+            start = merge_bound(start, detail)
+        else:
+            if end is None:
+                raise ValueError("missing closing date")
+            end = merge_bound(end, detail)
+    return start, end
+
+
 def application_window(
     text: str, posted: date, *, course_registration: bool = False, strict: bool = False
 ) -> Window | None:
@@ -261,7 +368,7 @@ def application_window(
                 r"수강(?:[(]장바구니[)])?$", before
             ):
                 continue
-            start, end = parse_window(
+            start, end = _application_field(
                 m[0], s[m.end() : m.end() + 100], posted, strict=strict
             )
             if start:
