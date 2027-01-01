@@ -134,14 +134,16 @@ DENIED = re.compile(
     r"^(?:이|가|은|는|도|이란|이라는|인것)?(?:아니|아닌|아닙|아님|말고|대신|안되|맞지않)"
 )
 RESULT = re.compile(
-    r"(?:차이|합계|정답|결과|즉|최종(?:인원|금액)?|총액)(?:은|는|가|이|:)?(?:약)?$"
+    r"(?:차이|합계|합산|합하면|합치면|합은|정답|결과|최종(?:인원|금액)?|총액)"
+    r"(?:은|는|가|이|로)?(?::)?(?:총|약)?$"
 )
 
 
 # Only a direction attached to the quantity can supply its sign. A past
 # event in another clause says nothing about the current deadline.
 ELAPSED_PREFIX = re.compile(
-    r"(?:경과한?|지난|초과한?|지각한?)(?:시간|기간|일수|분수)?(?:은|는|이|가|:)?$"
+    r"(?:(?:경과|초과|지각)(?:한|된|한지|된지|한후|되어|해서)?|지난|지난지|지나간)"
+    r"(?:시간|기간|일수|분수)?(?:은|는|이|가)?(?::)?(?:약|총|벌써|이미)?$"
     r"|(?:접수|마감|종료)(?:일|시각)?(?:후|이후)(?:로)?$"
     r"|지각(?:입니다\.|하였으며|하여)?마감(?:시각|시간)?기준(?:과의)?차이(?:는|가)?$"
 )
@@ -156,6 +158,7 @@ def quantity(answer: str, value: int, unit: str) -> bool:
         return False
     unit = unit.strip()
     claims = set()
+    remaining = set()
     conclusions = set()
     for line in answer.splitlines():
         # Keep sentence punctuation distinct from a fractional value.
@@ -179,15 +182,19 @@ def quantity(answer: str, value: int, unit: str) -> bool:
                 or (ELAPSED_PREFIX.search(before) and not direction.startswith("남"))
             ):
                 amount = -amount
-            claims.add(amount)
-            if (
-                RESULT.search(before)
-                or REMAINING_PREFIX.search(before)
-                or after.startswith("차이")
+            # Operands may each have a direction of their own. Never put
+            # them in the same set as the arithmetic result.
+            if RESULT.search(before) or after.startswith("차이"):
+                conclusions.add(amount)
+            elif (
+                REMAINING_PREFIX.search(before)
+                or before.endswith("즉")
                 or direction.startswith(("남았", "남음", "남아", "남은"))
             ):
-                conclusions.add(amount)
-    return (conclusions or claims) == {value}
+                remaining.add(amount)
+            else:
+                claims.add(amount)
+    return (conclusions or remaining or claims) == {value}
 
 
 BOUNDARY = re.compile(
