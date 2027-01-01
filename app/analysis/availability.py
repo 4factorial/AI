@@ -32,7 +32,11 @@ BREAK = re.compile(BREAK_LABEL)
 BREAK_BEFORE = re.compile(rf"{CLOCK_SERIES}$")
 BREAK_SUSPENSION = re.compile(rf"{BREAK_LABEL}[:：]?{CLOCK_SERIES}접수중단")
 UNSUPPORTED = re.compile(r"공휴일|법정휴일|요일별|격주")
-OTHER_HOURS = re.compile(r"^(?:면접|시험|상담|문의|전화|행사|교육|수업|강의)")
+OTHER_FIELD = r"(?:면접|시험|상담|문의|전화|행사|교육|수업|강의)"
+OTHER_HOURS = re.compile("^" + OTHER_FIELD)
+FIELD_BOUNDARY = re.compile(
+    rf"[,/·;|–—-](?=(?:{OTHER_FIELD}|신청|접수)(?:시간|일정|일시|기간|장소|방법)[:：]?)"
+)
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,16 @@ class Availability:
     weekdays: frozenset[int] = ALL_DAYS
     breaks: frozenset[tuple[time, time]] = frozenset()
     unknown: bool = False
+    days_specified: bool = False
+
+    def revised(self, change: "Availability") -> "Availability":
+        """Carry over only the constraints a partial revision does not replace."""
+        return Availability(
+            weekdays=change.weekdays if change.days_specified else self.weekdays,
+            breaks=change.breaks or self.breaks,
+            unknown=self.unknown or change.unknown,
+            days_specified=self.days_specified or change.days_specified,
+        )
 
     def allows(self, day: date, at: time | None) -> bool | None:
         if self.unknown:
@@ -85,12 +99,19 @@ def _break_intervals(line: str, marker: re.Match[str]) -> tuple[tuple[time, time
 
 def availability(*sources: str) -> Availability:
     days = ALL_DAYS
+    days_specified = False
     pauses = set()
     for text in sources:
         active = False
         unrelated = False
-        for raw in text.splitlines():
-            line = schedule_line(raw)
+        # Split only on labelled section boundaries. A comma followed by
+        # another time range is still part of the current break.
+        lines = (
+            part
+            for raw in text.splitlines()
+            for part in FIELD_BOUNDARY.split(schedule_line(raw))
+        )
+        for line in lines:
             if not line:
                 continue
             if HOURS_LINE.match(line) or LABEL.search(line) or DAILY.match(line):
@@ -106,7 +127,7 @@ def availability(*sources: str) -> Availability:
                 explicit_day = day_rule and (
                     day_rule["modifier"]
                     or line[day_rule.end() :].startswith(("만", "한정", "에만"))
-                    or raw.lstrip().startswith(("(", "[", "（", "【"))
+                    or not line[day_rule.end() :].strip(")]】")
                 )
                 if unrelated or not (BREAK.match(line) or explicit_day):
                     continue
@@ -119,7 +140,10 @@ def availability(*sources: str) -> Availability:
             if UNSUPPORTED.search(line):
                 return Availability(unknown=True)
             day_text = DATE_NOTE.sub("", line)
+            if "매일" in day_text:
+                days_specified = True
             for match in DAYS.finditer(day_text):
+                days_specified = True
                 if match["modifier"] == "포함":
                     continue
                 if not match["modifier"] and re.match(
@@ -134,4 +158,4 @@ def availability(*sources: str) -> Availability:
                     pauses.update(_break_intervals(line, note))
                 except ValueError:
                     return Availability(unknown=True)
-    return Availability(days, frozenset(pauses), not days)
+    return Availability(days, frozenset(pauses), not days, days_specified)

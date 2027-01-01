@@ -221,7 +221,8 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
     start = end = campus = method = None
     until_only = False
     sources = []
-    restrictions = []
+    clock = None
+    rule = Availability()
     ambiguous = False
 
     # Same-day originals precede explicitly marked changes. Ignore conflicting
@@ -241,7 +242,8 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
             ambiguous = True
         if v.cancelled and same:
             start = end = campus = method = None
-            restrictions.clear()
+            clock = None
+            rule = Availability()
             until_only = False
             sources = []
             continue
@@ -252,9 +254,14 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
         ):
             sources = []
         if not v.revised or v.start:
-            restrictions.clear()
+            clock = v.clock_only or v.start
+            rule = v.hours
             until_only = v.until_only
-        restrictions.append((v.hours, v.clock_only))
+        else:
+            # A new daily clock supersedes the previous hours. The original
+            # starting date still bounds eligibility, even after an extension.
+            clock = v.clock_only or clock
+            rule = rule.revised(v.hours)
         start = v.start or (start if v.revised else None)
         end = v.end
         campus = v.campus if v.campus is not None or not v.revised else campus
@@ -279,20 +286,13 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
     for mark in (start, end):
         if mark and day == mark.at.date() and (not mark.timed or query.at is None):
             raise Uncertain
-    for rule, clock in restrictions:
-        if clock is not None:
-            within = clock.within_hours(query.at)
-            if within is None:
-                raise Uncertain
-            if not within:
-                return None
-        allowed = rule.allows(day, query.at)
-        if allowed is None:
-            raise Uncertain
-        if not allowed:
-            return None
-    if start:
-        within = start.within_hours(query.at)
+    allowed = rule.allows(day, query.at)
+    if allowed is None:
+        raise Uncertain
+    if not allowed:
+        return None
+    if clock:
+        within = clock.within_hours(query.at)
         if within is None:
             raise Uncertain
         if not within:
