@@ -13,6 +13,7 @@ from app.db.repository import vector_literal
 from app.providers import Encoder
 from app.retrieval.bm25 import BM25
 from app.retrieval.conditions import QueryInfo, check
+from app.retrieval.openrouter import OpenRouterReranker, RetrievalError
 from app.retrieval.policy import Plan, SearchRequest, plan_for
 from app.retrieval.reranker import Reranker
 from app.retrieval.store import Evidence, index_chunks, rank
@@ -45,11 +46,13 @@ class Retriever:
         mode: Literal["off", "fixed", "adaptive"] = "off",
         candidates: int = 20,
         query_mode: QueryMode = "off",
+        adaptive_candidates: int | None = None,
     ):
         self.analyzer = QueryAnalyzer(query_mode, encoder)
         self.reranker = reranker
         self.mode = mode
         self.candidates = candidates
+        self.adaptive_candidates = adaptive_candidates
         self.database = database
         self.encoder = encoder
         self.ttl = ttl
@@ -73,17 +76,21 @@ class Retriever:
         index = await self._keywords()
         vector = None
         if self.encoder is not None:
-            vectors = await asyncio.to_thread(self.encoder.encode, [request.question])
             try:
+                vectors = await asyncio.to_thread(
+                    self.encoder.encode, [request.question]
+                )
                 (vector,) = vectors
                 vector_literal(vector)
+            except RetrievalError:
+                logger.warning("Hosted query embedding unavailable, using BM25")
             except (TypeError, ValueError, OverflowError) as exc:
                 raise InvalidQueryVector from exc
         info = None
         if self.analyzer.mode != "off":
             info = await asyncio.to_thread(self.analyzer.analyze, request, vector)
         plan = plan_for(request, info)
-        if self.encoder is None:
+        if vector is None:
             plan = plan.model_copy(update={"bm25_weight": 1.0})
         scores = await asyncio.to_thread(index.scores, request.question)
         depth = self.candidate_limit(plan)
@@ -135,6 +142,10 @@ class Retriever:
 
     async def link_scores(self, question: str, hits: list[Evidence]) -> list[float]:
         """Reuse scores for the same search, or score the entire shortlist."""
+        # Entity linking uses raw BGE logit thresholds. Do not treat hosted
+        # relevance scores as logits or rerank skipped queries a second time.
+        if isinstance(self.reranker, OpenRouterReranker):
+            return []
         if all(h.rerank_score is not None for h in hits):
             return [h.rerank_score for h in hits]
         if self.reranker is None:
@@ -195,7 +206,7 @@ class Retriever:
         depth = (
             self.candidates
             if self.mode == "fixed"
-            else (30 if plan.strategy == "list" else 20)
+            else (self.adaptive_candidates or (30 if plan.strategy == "list" else 20))
         )
         return max(plan.limit, depth)
 
