@@ -7,7 +7,14 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from itertools import groupby
 
-from app.analysis.dates import KST, Point, application_window
+from app.analysis.dates import (
+    EMPTY,
+    KST,
+    Point,
+    Window,
+    application_window,
+)
+from app.analysis.dates import resolve as resolve_points
 from app.analysis.notice import CONTACT, fields
 from app.reasoning.engine import ReasonRequest
 from app.reasoning.facts import Uncertain, compact
@@ -20,6 +27,26 @@ REVISION = re.compile(
     r"(?:접수|모집|신청)?(?:기간|기한|마감일)?(?:연장|정정|수정|변경|취소|철회|조기마감)"
 )
 CANCEL = re.compile(r"취소|철회|조기마감|모집중단|접수종료")
+# Strip the notice noun only when it belongs to a change label. The rest
+# of the title, including year, host, and round, is still required to match.
+CHANGE_LABEL = re.compile(
+    rf"(?:{REVISION.pattern}|{CANCEL.pattern})(?:안내|공지|공고|알림)?"
+)
+WITHDRAWAL = re.compile(
+    r"(?:참가|수강|참여)?신청(?:을|의)?취소"
+    r"(?=(?:방법|절차|기한|기간|버튼|메뉴|가능|불가|시에는|하려|하고자|"
+    r"(?:를)?원하|(?:및|또는)(?:변경|수정)|(?:는|는요|할수).{0,16}(?:마이페이지|포털|직접|문의|가능|불가)))"
+)
+STOP = re.compile(
+    r"(?:모집|접수)(?:을|를)?(?:취소합니다|철회합니다|조기마감되었습니다)"
+)
+PENDING = re.compile(
+    r"(?:모집|신청|접수)(?:기간|일정|마감)?(?:이|가|을|를)?(?:잠정)?(?:연기|중단|취소|추후공지)"
+)
+BENEFIT = re.compile(
+    r"선착순\d+명(?:에게)?(?:음료|커피|모바일)?(?:쿠폰|기프티콘|경품)(?:증정|제공|지급)"
+)
+LIMIT = re.compile(r"선착순|예산소진|조기종료|조기마감|변경예정")
 OTHER = re.compile(
     r"결과발표|선발결과|선정결과|수상자|수상작발표|시상식|참관자|합격자|심사결과"
 )
@@ -48,6 +75,33 @@ class Version:
     until_only: bool
 
 
+def _schedule(
+    text: str, attachment: str, title: str, posted: date
+) -> tuple[Window, str]:
+    """Keep a daily schedule from either source, never join conflicting intervals."""
+    if posted == date.min:
+        return EMPTY, ""
+    windows = []
+    for part in (text, attachment):
+        if not part:
+            continue
+        parsed = application_window(part, posted, strict=True)
+        if parsed == EMPTY:
+            return EMPTY, ""
+        if parsed:
+            windows.append((parsed, compact(part)))
+    if not windows:
+        return application_window(title, posted, strict=True) or EMPTY, compact(title)
+    if len(windows) == 1:
+        return windows[0]
+    try:
+        start = resolve_points({a for (a, _), _ in windows if a})
+        end = resolve_points({b for (_, b), _ in windows if b})
+    except ValueError:
+        return EMPTY, ""
+    return (start, end), " ".join(part for _, part in windows)
+
+
 def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] | None:
     title = compact(row.title)
     if OTHER.search(title):
@@ -60,45 +114,28 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         posted = date.min
     if posted > query.day:
         return None
-    revised = bool(REVISION.search(title) or CANCEL.search(title))
-    # Do not fuzzy-merge different departments, rounds, years or boards.
-    key = re.sub(r"[^가-힣a-z0-9]", "", CANCEL.sub("", REVISION.sub("", title)).lower())
-    key = re.sub(r"(?:참가자|참여자)?(?:모집|공고|안내)+$", "", key)
-    text = row.body or ""
-    description = compact(text or row.attachment or "")
-    label = title + " " + description[:800]
+    heading = WITHDRAWAL.sub("", title)
+    revised = bool(CHANGE_LABEL.search(heading))
+    key = re.sub(r"[^가-힣a-z0-9]", "", CHANGE_LABEL.sub("", heading).lower())
+    key = re.sub(r"(?:참가자|참여자)?(?:모집|공고|공지|안내)+$", "", key)
+    text, attachment = row.body or "", row.attachment or ""
+    # Check restrictions independently, even if another source supplied dates.
+    # A field at the end of one source must not consume the next source.
+    descriptions = [compact(part) for part in (text, attachment) if part]
+    sources = [heading, *(WITHDRAWAL.sub("", x) for x in descriptions)]
     campus = None
-    if OUTSIDE.search(title) or OUTSIDE.search(description):
+    if any(OUTSIDE.search(x) for x in sources):
         campus = False
-    elif CAMPUS.search(label) or re.search(r"(?:교내(?!외)|학내)", title):
+    elif (
+        CAMPUS.search(title)
+        or re.search(r"교내(?!외)|학내", title)
+        or any(CAMPUS.search(x[:800]) for x in descriptions)
+    ):
         campus = True
-    cancelled = bool(
-        CANCEL.search(title)
-        or re.search(
-            r"(?:모집|접수)(?:을|를)?(?:취소합니다|철회합니다|조기마감되었습니다)",
-            compact(text),
-        )
-    )
-    window = None
-    period = ""
-    for part in (text, row.attachment, row.title):
-        if part and posted != date.min:
-            window = application_window(part, posted, strict=True)
-            if window is not None:
-                period = compact(part)
-                break
-    start, end = window or (None, None)
-    # An explicit postponement without a replacement must not reuse the old date.
-    pending_change = re.search(
-        r"(?:모집|신청|접수)(?:기간|일정|마감)?(?:이|가|을|를)?(?:잠정)?(?:연기|중단|취소|추후공지)",
-        description,
-    )
-    # A benefit for early respondents does not limit enrollment.
-    limits = re.sub(
-        r"선착순\d+명(?:에게)?(?:음료|커피|모바일)?(?:쿠폰|기프티콘|경품)(?:증정|제공|지급)",
-        "",
-        description + title,
-    )
+    cancelled = bool(CANCEL.search(heading) or any(STOP.search(x) for x in sources))
+    pending_change = any(PENDING.search(x) for x in sources)
+    limited = any(LIMIT.search(BENEFIT.sub("", x)) for x in sources)
+    (start, end), period = _schedule(text, attachment, row.title, posted)
     until_only = bool(
         not start
         and not revised
@@ -111,20 +148,16 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
     invalid = (
         posted == date.min
         or bool(pending_change)
+        or row.truncated
         or row.body is None
         or not row.analysis_id
         or row.analysis_id < 1
         or not end
-        or bool(
-            re.search(
-                r"선착순|예산소진|조기종료|조기마감|변경예정",
-                limits,
-            )
-        )
+        or limited
     )
-    method = (
-        fields(text or row.attachment or "").get("method") if query.method else None
-    )
+    method = None
+    if query.method:
+        method = fields(text).get("method") or fields(attachment).get("method")
     return (row.board, key), Version(
         posted,
         row.title,
@@ -214,6 +247,12 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
     for mark in (start, end):
         if mark and day == mark.at.date() and (not mark.timed or query.at is None):
             raise Uncertain
+    if start:
+        within = start.within_hours(query.at)
+        if within is None:
+            raise Uncertain
+        if not within:
+            return None
     if query.at:
         now = datetime.combine(day, query.at, KST)
         if (start and now < start.at) or now > end.at:

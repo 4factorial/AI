@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
 LABEL = re.compile(
@@ -36,6 +36,15 @@ END_ONLY = re.compile(
 class Point:
     at: datetime
     timed: bool
+    # Set only on the opening point of a recurring application window.
+    daily_close: time | None = None
+
+    def within_hours(self, at: time | None) -> bool | None:
+        if self.daily_close is None:
+            return True
+        if at is None:
+            return None
+        return self.at.time() <= at <= self.daily_close
 
 
 Window = tuple[Point | None, Point | None]
@@ -163,6 +172,31 @@ def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
     return new
 
 
+DAILY = re.compile(r"^[,·]?(?:[(]?(?:매일|일일|(?:접수|신청)시간[:：]?(?:매일)?)|[(])")
+
+
+def _daily_range(
+    start: Point, end: Point, tail: str, posted: date
+) -> tuple[Point, Point, str]:
+    # "3.1 ~ 3.5 09:00~16:00" and "3.1 ~ 3.5 매일 09:00~16:00".
+    # A clock attached to *each* date instead indicates a continuous interval.
+    marker = DAILY.match(tail) if not end.timed else None
+    if marker and CLOCK.match(tail[marker.end() :]):
+        if start.timed:
+            raise ValueError("conflicting opening hours")
+        end, tail = point(tail[marker.end() :], posted, Point(end.at, True))
+        if not DASH.match(tail):
+            raise ValueError("missing daily closing time")
+    sep = DASH.match(tail)
+    if not end.timed or start.timed or not sep or not CLOCK.match(tail[sep.end() :]):
+        return start, end, tail
+    closing, tail = point(tail[sep.end() :], posted, end)
+    if closing.at < end.at:
+        raise ValueError("overnight office hours")
+    opening = datetime.combine(start.at.date(), end.at.time(), tzinfo=KST)
+    return Point(opening, True, closing.at.time()), closing, tail
+
+
 def parse_window(
     label: str, value: str, posted: date, *, strict: bool = False
 ) -> Window:
@@ -175,18 +209,7 @@ def parse_window(
     sep = DASH.match(tail)
     if sep and re.match(r"(?:오전|오후|\d)", tail[sep.end() :]):
         end, rest = point(tail[sep.end() :], posted, start)
-        # A daily time window after a date range, e.g. 3.2~3.5 09:00~16:00.
-        if end.timed and not start.timed and DASH.match(rest) and CLOCK.match(rest[1:]):
-            closing, rest = point(rest[1:], posted, end)
-            if closing.at < end.at:
-                raise ValueError("overnight office hours")
-            start = Point(
-                start.at.replace(
-                    hour=end.at.hour, minute=end.at.minute, second=end.at.second
-                ),
-                True,
-            )
-            end = closing
+        start, end, rest = _daily_range(start, end, rest, posted)
         end = updated_deadline(end, rest, strict=strict)
         if end.at.date() < start.at.date() or (
             start.timed and end.timed and end.at < start.at

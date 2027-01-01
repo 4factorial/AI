@@ -17,6 +17,7 @@ class Listing:
     published: str | None
     body: str | None
     attachment: str | None
+    truncated: bool = False
 
 
 # A missing BE mapping must not resurrect an older version. Keep the row for
@@ -28,11 +29,16 @@ SELECT a.id AS analysis_id, n.category AS board, n.title,
             THEN CASE WHEN length(n.payload->>'content') <= 32000
                       THEN n.payload->>'content' END
             ELSE coalesce(parts.body, '') END AS body,
-       parts.attachment
+       parts.attachment,
+       (parts.attachment IS NULL AND parts.has_attachment)
+       OR (parts.body IS NULL AND parts.has_body
+           AND jsonb_typeof(n.payload->'content') IS DISTINCT FROM 'string') AS truncated
 FROM crawl.notices n
 LEFT JOIN public.notice_analyses a USING (source_id,notice_id)
 JOIN LATERAL (
-    SELECT CASE WHEN sum(length(c.body)) FILTER (WHERE c.origin='notice')<=32000
+    SELECT bool_or(c.origin IN ('attachment','pdf')) AS has_attachment,
+           bool_or(c.origin='notice') AS has_body,
+           CASE WHEN sum(length(c.body)) FILTER (WHERE c.origin='notice')<=32000
                 THEN string_agg(c.body, E'\\n' ORDER BY c.chunk_id)
                      FILTER (WHERE c.origin='notice') END AS body,
            CASE WHEN sum(length(c.body)) FILTER (WHERE c.origin IN ('attachment','pdf'))<=32000
