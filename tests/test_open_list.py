@@ -10,7 +10,7 @@ from app.analysis.dates import KST
 from app.config import Settings
 from app.generation.service import AnswerService
 from app.main import create_app
-from app.reasoning.engine import ReasonRequest
+from app.reasoning.engine import ReasonRequest, ReasonResult
 from app.reasoning.facts import Uncertain
 from app.reasoning.list_query import parse_list
 from app.reasoning.open_list import batch, render, resolve
@@ -177,7 +177,11 @@ def test_distinct_rounds_and_duplicates():
 @pytest.mark.anyio
 async def test_clock_snapshot_only_for_today(monkeypatch):
     svc = AnswerService(Mock(), Settings(_env_file=None, answer_mode="hybrid"), Mock())
-    svc.gather = AsyncMock(return_value=Mock(missing=True))
+    svc.gather = AsyncMock(
+        return_value=ReasonResult(
+            operation="unsupported", scope="retrieved", status="insufficient"
+        )
+    )
     now = Mock()
     now.now.return_value = datetime(2028, 3, 2, 11, 12, 13, 400, tzinfo=KST)
     monkeypatch.setattr("app.generation.service.datetime", now)
