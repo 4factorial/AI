@@ -274,3 +274,130 @@ def test_same_day_opening(hour, opened):
         bool(decide(listing("접수 기간: 3월 2일 09:00 ~ 3월 3일 11:00"), at=time(hour)))
         is opened
     )
+
+
+@pytest.mark.parametrize(
+    "restriction",
+    [
+        "선착순 30명",
+        "예산 소진 시 마감",
+        "접수 잠정 중단",
+        "모집 일정 추후 공지",
+    ],
+)
+@pytest.mark.parametrize("body", ["자세한 사항은 첨부파일 참조", PERIOD])
+def test_restrictions_apply_even_when_dates_and_notes_are_split(body, restriction):
+    with pytest.raises(Uncertain):
+        decide(listing(body, attachment=PERIOD + "\n" + restriction))
+
+
+def test_attachment_scope_and_method_even_with_body():
+    assert decide(listing("첨부 참고", attachment=PERIOD + " 주최: 외부기관")) is None
+    item = decide(
+        listing(PERIOD, attachment="신청 방법: 온라인 접수\n선착순 20명 쿠폰 지급"),
+        q=ASK + " 신청 방법도",
+    )
+    assert item.method == "온라인 접수"
+    assert decide(listing(PERIOD, attachment="모집을 취소합니다.")) is None
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    ["09:00~16:00", "매일 09시~16시", "(매일 오전 9시~오후 4시)", "09:00∼16:00"],
+)
+def test_daily_hours_are_not_one_continuous_interval(schedule):
+    row = listing("접수기간: 2028.03.01~2028.03.05 " + schedule)
+    assert decide(row, at=time(8, 59)) is None
+    assert decide(row, at=time(9))
+    assert decide(row, at=time(16))
+    assert decide(row, at=time(16, 1)) is None
+    assert decide(row, at=time(20)) is None
+    with pytest.raises(Uncertain):
+        decide(row, at=None)
+
+
+def test_continuous_range_can_span_nights():
+    assert decide(listing("접수기간: 2028.03.01 09:00~2028.03.05 16:00"), at=time(20))
+
+
+@pytest.mark.parametrize(
+    "heading", ["[취소 안내]", "[모집취소 공지]", "(접수 취소 안내)", "[취소]"]
+)
+def test_cancel_tag_followed_by_notice_noun(heading):
+    update = listing(
+        "모집을 취소합니다.",
+        title=heading + " 교내 별빛 공모전",
+        n=4,
+        posted="2028-03-02",
+    )
+    assert decide(listing(), update) is None
+
+
+@pytest.mark.parametrize(
+    "marker", ["[정정 공지]", "[접수 기간 연장 안내]", "(수정 공고)"]
+)
+def test_revision_tag_and_inherited_hours(marker):
+    row = listing("접수기간: 2028.02.28~2028.03.01 09:00~16:00")
+    later = listing(
+        "접수 마감: 2028.03.06 16:00",
+        title=marker + " 교내 별빛 공모전",
+        n=3,
+        posted="2028-03-01",
+    )
+    assert decide(row, later, at=time(10)).ids == (1, 3)
+    assert decide(row, later, at=time(17)) is None
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "신청 취소는 마이페이지에서 가능합니다.",
+        "신청 취소 방법: 포털에서 취소 버튼을 선택하세요.",
+        "신청 취소 및 변경은 신청자가 직접 진행합니다.",
+        "신청을 취소하려면 담당자에게 연락하세요.",
+        "신청 취소 기한은 마감 전날입니다.",
+        "신청 취소를 원하시면 문의하세요.",
+    ],
+)
+def test_withdrawal_instructions_do_not_stop_recruitment(instruction):
+    assert decide(listing(PERIOD + "\n" + instruction))
+    assert decide(listing(PERIOD, attachment=instruction))
+
+
+def test_withdrawal_does_not_hide_an_actual_stop():
+    with pytest.raises(Uncertain):
+        decide(listing(PERIOD + " 신청 취소 방법은 포털 참고. 모집 잠정 중단"))
+    assert (
+        decide(listing(PERIOD + " 신청 취소는 포털에서 가능합니다. 모집을 취소합니다."))
+        is None
+    )
+
+
+def test_daily_attachment_narrows_body_dates_and_disallows_conflict():
+    body = "접수 기간: 2028.03.01~2028.03.05"
+    row = listing(body, attachment=body + " 09:00~16:00")
+    assert decide(row, at=time(16))
+    assert decide(row, at=time(20)) is None
+    with pytest.raises(Uncertain):
+        decide(listing(body, attachment="접수 기간: 2028.03.01~2028.03.03"))
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_over_budget_attachment_is_not_interpreted_as_no_restriction(
+    settings, test_url
+):
+    with psycopg.connect(test_url) as db:
+        db.execute((Path(__file__).parent / "fixtures/database.sql").read_text())
+        db.execute(
+            """UPDATE crawl.notices SET title='교내 별빛 공모전',published_at='2028-02-19',
+                    payload=jsonb_build_object('content',%s::text)
+                    WHERE source_id='kau-main' AND notice_id='a'""",
+            (PERIOD,),
+        )
+        db.execute("""UPDATE crawl.chunks SET body=repeat('가',32001)||' 선착순 20명'
+                   WHERE source_id='kau-main' AND notice_id='a'""")
+    api = create_app(settings.model_copy(update={"answer_mode": "hybrid"}))
+    async with api.router.lifespan_context(api):
+        result = await api.state.answers.answer("오늘 10시 접수 중인 교내 공모전", DAY)
+    assert not result.notice_ids and "후보 1건" in result.answer
