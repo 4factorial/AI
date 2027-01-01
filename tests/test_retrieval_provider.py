@@ -4,7 +4,7 @@ import json
 import logging
 import math
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import psycopg
@@ -77,7 +77,8 @@ def reply(count=2, model="BAAI/bge-m3"):
 @pytest.mark.parametrize(
     "alias", ["BAAI/bge-m3", "baai/bge-m3", "parasail-bge-m3", "bge-m3"]
 )
-def test_normalize_reorder_redact_and_bill(alias, caplog):
+@pytest.mark.anyio
+async def test_normalize_reorder_redact_and_bill(alias, caplog):
     def respond(req):
         assert str(req.url) == "https://openrouter.ai/api/v1/embeddings"
         body = json.loads(req.content)
@@ -87,9 +88,9 @@ def test_normalize_reorder_redact_and_bill(alias, caplog):
         return httpx.Response(200, json=reply(model=alias))
 
     caplog.set_level(logging.INFO, logger="uvicorn.error")
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         enc = OpenRouterEncoder(RetrievalClient(client, config()))
-        out = enc.encode(["전화 +82 10-0000-0000", "학번 2029-000012"])
+        out = await enc.encode(["전화 +82 10-0000-0000", "학번 2029-000012"])
     assert out[0][0] == out[1][1] == 1
     assert "tokens=32" in caplog.text and "cost_usd=0.0001" in caplog.text
     assert "fake-external" not in caplog.text and "2029-" not in caplog.text
@@ -111,16 +112,15 @@ def test_normalize_reorder_redact_and_bill(alias, caplog):
         {"error": {"message": "hidden"}},
     ],
 )
-def test_reject_bad_batch(bad):
-    with (
-        httpx.Client(
-            transport=httpx.MockTransport(
-                lambda _: httpx.Response(200, json=reply() | bad)
+@pytest.mark.anyio
+async def test_reject_bad_batch(bad):
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=reply() | bad))
+    ) as client:
+        with pytest.raises(RetrievalError):
+            await OpenRouterEncoder(RetrievalClient(client, config())).encode(
+                ["a", "b"]
             )
-        ) as client,
-        pytest.raises(RetrievalError),
-    ):
-        OpenRouterEncoder(RetrievalClient(client, config())).encode(["a", "b"])
 
 
 @pytest.mark.parametrize(
@@ -134,21 +134,21 @@ def test_reject_bad_batch(bad):
         [math.nan] * DIMENSIONS,
     ],
 )
-def test_malformed_vectors(v):
+@pytest.mark.anyio
+async def test_malformed_vectors(v):
     data = reply(1)
     data["data"][0]["embedding"] = v
-    with (
-        httpx.Client(
-            transport=httpx.MockTransport(
-                lambda _: httpx.Response(200, content=json.dumps(data))
-            )
-        ) as client,
-        pytest.raises(RetrievalError),
-    ):
-        OpenRouterEncoder(RetrievalClient(client, config())).encode(["one"])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=json.dumps(data))
+        )
+    ) as client:
+        with pytest.raises(RetrievalError):
+            await OpenRouterEncoder(RetrievalClient(client, config())).encode(["one"])
 
 
-def test_rerank_indices_and_excerpt_boundaries():
+@pytest.mark.anyio
+async def test_rerank_indices_and_excerpt_boundaries():
     def respond(req):
         assert req.url.path == "/api/v1/rerank"
         body = json.loads(req.content)
@@ -165,33 +165,35 @@ def test_rerank_indices_and_excerpt_boundaries():
             },
         )
 
-    with httpx.Client(transport=httpx.MockTransport(respond)) as c:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as c:
         model = OpenRouterReranker(
             RetrievalClient(c, config(openrouter_rerank_chars=64))
         )
-        assert model.score(
+        assert await model.score(
             "2029-000012", ["가" * 58 + " +82 10-0000-0000", "demo@example.org"]
         ) == [0.1, 0.9]
 
 
 @pytest.mark.parametrize("bad", [None, True, math.nan, "0.95", math.inf])
-def test_invalid_rerank_score(bad):
+@pytest.mark.anyio
+async def test_invalid_rerank_score(bad):
     def respond(_):
         return httpx.Response(
             200, content=json.dumps({"results": [{"index": 0, "relevance_score": bad}]})
         )
 
-    with (
-        httpx.Client(transport=httpx.MockTransport(respond)) as client,
-        pytest.raises(RetrievalError),
-    ):
-        OpenRouterReranker(RetrievalClient(client, config())).score("q", ["doc"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(RetrievalError):
+            await OpenRouterReranker(RetrievalClient(client, config())).score(
+                "q", ["doc"]
+            )
 
 
 @pytest.mark.parametrize(
     "code,count", [(301, 1), (401, 1), (402, 1), (429, 2), (503, 2)]
 )
-def test_bounded_retry_and_no_redirects(code, count):
+@pytest.mark.anyio
+async def test_bounded_retry_and_no_redirects(code, count):
     calls = []
 
     def respond(req):
@@ -200,19 +202,18 @@ def test_bounded_retry_and_no_redirects(code, count):
             code, headers={"Retry-After": "0", "Location": "https://example.org/other"}
         )
 
-    with (
-        httpx.Client(
-            transport=httpx.MockTransport(respond), follow_redirects=True
-        ) as c,
-        pytest.raises(RetrievalError),
-    ):
-        OpenRouterEncoder(RetrievalClient(c, config(openrouter_max_retries=1))).encode(
-            ["q"]
-        )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), follow_redirects=True
+    ) as c:
+        with pytest.raises(RetrievalError):
+            await OpenRouterEncoder(
+                RetrievalClient(c, config(openrouter_max_retries=1))
+            ).encode(["q"])
     assert calls == ["openrouter.ai"] * count
 
 
-def test_rate_limit_does_not_block_other_endpoint():
+@pytest.mark.anyio
+async def test_rate_limit_does_not_block_other_endpoint():
     calls = []
 
     def respond(req):
@@ -221,12 +222,12 @@ def test_rate_limit_does_not_block_other_endpoint():
             return httpx.Response(200, json=reply(1))
         return httpx.Response(429, headers={"Retry-After": "60"})
 
-    with httpx.Client(transport=httpx.MockTransport(respond)) as c:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as c:
         api = RetrievalClient(c, config(openrouter_max_retries=2))
         for _ in range(2):
             with pytest.raises(RetrievalError):
-                OpenRouterReranker(api).score("q", ["doc"])
-        assert OpenRouterEncoder(api).encode(["doc"])[0][0] == 1
+                await OpenRouterReranker(api).score("q", ["doc"])
+        assert (await OpenRouterEncoder(api).encode(["doc"]))[0][0] == 1
     assert len(calls) == 2
 
 
@@ -245,7 +246,7 @@ async def test_real_lifespan_remote_embeddings_no_local_preload(monkeypatch):
 
     monkeypatch.setattr("app.main.LocalEncoder", fail)
     monkeypatch.setattr("app.main.LocalReranker", fail)
-    monkeypatch.setattr(RetrievalClient, "request", lambda *args: reply(1))
+    monkeypatch.setattr(RetrievalClient, "request", AsyncMock(return_value=reply(1)))
     app = create_app(config())
     async with (
         app.router.lifespan_context(app),
@@ -268,7 +269,7 @@ async def test_worker_separates_vectors_and_fails_closed(test_url):
     with psycopg.connect(test_url) as db:
         db.execute((Path(__file__).parent / "fixtures/database.sql").read_text())
     cfg = config(database_url=test_url)
-    with httpx.Client(
+    async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(200, json=reply()))
     ) as c:
         model = OpenRouterEncoder(RetrievalClient(c, cfg))
@@ -283,7 +284,7 @@ async def test_worker_separates_vectors_and_fails_closed(test_url):
             ("openrouter:baai/bge-m3",)
         ]
         db.execute("UPDATE crawl.chunks SET content_hash='new'")
-    with httpx.Client(
+    async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(402))
     ) as c:
         stats = await worker.run_once(cfg, OpenRouterEncoder(RetrievalClient(c, cfg)))
@@ -296,7 +297,7 @@ async def test_fallback_keeps_board_and_first_stage(test_url, monkeypatch):
     with psycopg.connect(test_url) as db:
         db.execute((Path(__file__).parent / "fixtures/database.sql").read_text())
 
-    def fail(*args):
+    async def fail(*args):
         raise RetrievalError
 
     monkeypatch.setattr(RetrievalClient, "request", fail)
@@ -313,7 +314,7 @@ async def test_fallback_keeps_board_and_first_stage(test_url, monkeypatch):
 
 @pytest.mark.anyio
 async def test_no_logit_vote_or_unrequested_remote_call():
-    with httpx.Client(
+    async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: pytest.fail("unexpected call"))
     ) as c:
         rr = OpenRouterReranker(RetrievalClient(c, config()))
@@ -324,21 +325,23 @@ async def test_no_logit_vote_or_unrequested_remote_call():
 
 
 @pytest.mark.parametrize("code", [401, 402, 403, 400, 500])
-def test_no_raw_provider_errors_or_tokens_in_logs(code, caplog):
+@pytest.mark.anyio
+async def test_no_raw_provider_errors_or_tokens_in_logs(code, caplog):
     def respond(_):
         return httpx.Response(code, json={"error": "fake-external sensitive text"})
 
-    with httpx.Client(transport=httpx.MockTransport(respond)) as c:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as c:
         model = OpenRouterEncoder(RetrievalClient(c, config()))
         with pytest.raises(RetrievalError) as exc:
-            model.encode(["sensitive text"])
+            await model.encode(["sensitive text"])
         assert all(
             v not in str(exc.value) + caplog.text
             for v in ("fake-external", "sensitive text")
         )
 
 
-def test_read_timeout_no_duplicate_bill():
+@pytest.mark.anyio
+async def test_read_timeout_no_duplicate_bill():
     count = 0
 
     def respond(_):
@@ -346,24 +349,27 @@ def test_read_timeout_no_duplicate_bill():
         count += 1
         raise httpx.ReadTimeout("sensitive text")
 
-    with httpx.Client(transport=httpx.MockTransport(respond)) as c:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as c:
         api = RetrievalClient(c, config(openrouter_max_retries=2))
         with pytest.raises(RetrievalError):
-            OpenRouterEncoder(api).encode(["q"])
+            await OpenRouterEncoder(api).encode(["q"])
         assert count == 1
-        assert api.slots.acquire(blocking=False)
+        assert not api.slots.locked()
+        await api.slots.acquire()
         api.slots.release()
 
 
-def test_slot_queue_timeout_prevents_submission():
-    with httpx.Client(
+@pytest.mark.anyio
+async def test_slot_queue_timeout_prevents_submission():
+    async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: pytest.fail("unexpected call"))
     ) as c:
         api = RetrievalClient(
             c, config(openrouter_concurrency=1, retrieval_timeout_seconds=0.01)
         )
-        with api.slots, pytest.raises(RetrievalError):
-            OpenRouterEncoder(api).encode(["q"])
+        async with api.slots:
+            with pytest.raises(RetrievalError):
+                await OpenRouterEncoder(api).encode(["q"])
 
 
 @pytest.mark.anyio
@@ -374,7 +380,7 @@ async def test_api_worker_roundtrip(test_url, monkeypatch):
         db.execute((Path(__file__).parent / "fixtures/database.sql").read_text())
     calls = []
 
-    def respond(self, kind, body):
+    async def respond(self, kind, body):
         calls.append(kind)
         if kind == "embeddings":
             return reply(len(body["input"]))

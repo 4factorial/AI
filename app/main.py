@@ -28,6 +28,7 @@ from app.retrieval.openrouter import (
     OpenRouterReranker,
     RetrievalClient,
     RetrievalError,
+    encode_texts,
 )
 from app.retrieval.policy import SearchRequest
 from app.retrieval.reranker import LocalReranker, Reranker
@@ -50,8 +51,8 @@ def create_app(
     settings: Settings | None = None,
     *,
     rag: RagService | None = None,
-    encoder: Encoder | None = None,
-    reranker: Reranker | None = None,
+    encoder: Encoder | OpenRouterEncoder | None = None,
+    reranker: Reranker | OpenRouterReranker | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     local_encoder = None
@@ -68,7 +69,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
-        with httpx.Client(trust_env=False, follow_redirects=False) as client:
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
             remote = RetrievalClient(client, settings)
             enc = encoder
             rr = reranker
@@ -88,7 +89,11 @@ def create_app(
                 del api.state.encoder
 
     @asynccontextmanager
-    async def startup(api: FastAPI, encoder: Encoder | None, reranker: Reranker | None):
+    async def startup(
+        api: FastAPI,
+        encoder: Encoder | OpenRouterEncoder | None,
+        reranker: Reranker | OpenRouterReranker | None,
+    ):
         # Loading takes longer than the answer timeout, so do it before serving.
         if local_encoder is not None:
             await asyncio.to_thread(local_encoder.encode, ["준비"])
@@ -246,14 +251,16 @@ def create_app(
         return await asyncio.to_thread(analyze_notice, payload)
 
     @router.post("/embeddings")
-    def embeddings(request: Request, payload: EmbeddingRequest) -> EmbeddingResponse:
+    async def embeddings(
+        request: Request, payload: EmbeddingRequest
+    ) -> EmbeddingResponse:
         if payload.model != settings.active_embedding_model:
             raise HTTPException(400, "unsupported_model")
         active = getattr(request.app.state, "encoder", encoder)
         if active is None:
             raise HTTPException(503, "encoder_not_configured")
         try:
-            vectors = active.encode(payload.input)
+            vectors = await encode_texts(active, payload.input)
         except RetrievalError:
             raise HTTPException(503, "embedding_unavailable") from None
         if len(vectors) != len(payload.input):

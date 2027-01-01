@@ -1,9 +1,8 @@
-"""Synchronous OpenRouter adapters used from the existing inference threads."""
+"""Cancellable OpenRouter retrieval on the caller’s event loop."""
 
+import asyncio
 import logging
 import math
-from threading import BoundedSemaphore, Lock
-from time import monotonic, sleep
 from typing import Literal
 
 import httpx
@@ -11,6 +10,7 @@ import httpx
 from app.config import Settings
 from app.generation.openrouter import RETRYABLE, retry_after
 from app.privacy import mask_text, mask_texts
+from app.providers import Encoder
 from app.schemas import DIMENSIONS, Vector
 
 logger = logging.getLogger("uvicorn.error")
@@ -44,39 +44,45 @@ def _ordered(data: object, size: int) -> list[dict]:
 
 
 class RetrievalClient:
-    def __init__(self, client: httpx.Client, settings: Settings):
+    def __init__(self, client: httpx.AsyncClient, settings: Settings):
         self.client = client
         self.settings = settings
-        self.slots = BoundedSemaphore(settings.openrouter_concurrency)
-        self.lock = Lock()
+        self.slots = asyncio.BoundedSemaphore(settings.openrouter_concurrency)
         self.cooldown: dict[str, float] = {}
 
-    def request(self, kind: Literal["embeddings", "rerank"], body: dict) -> dict:
-        deadline = monotonic() + self.settings.retrieval_timeout_seconds
-        if not self.slots.acquire(timeout=self.settings.retrieval_timeout_seconds):
-            raise RetrievalError
+    async def request(self, kind: Literal["embeddings", "rerank"], body: dict) -> dict:
+        # One budget across admission, retries, and every chunk of the response.
+        # Cancellation from the parent must propagate, including during backoff.
+        deadline = (
+            asyncio.get_running_loop().time() + self.settings.retrieval_timeout_seconds
+        )
         try:
-            return self._post(kind, body, deadline)
-        except (ValueError, RecursionError, OverflowError, httpx.HTTPError):
+            async with asyncio.timeout_at(deadline), self.slots:
+                return await self._post(kind, body, deadline)
+        except (
+            TimeoutError,
+            ValueError,
+            RecursionError,
+            OverflowError,
+            httpx.HTTPError,
+        ):
             raise RetrievalError from None
-        finally:
-            self.slots.release()
 
-    def _post(self, kind: str, body: dict, deadline: float) -> dict:
+    async def _post(self, kind: str, body: dict, deadline: float) -> dict:
+        now = asyncio.get_running_loop().time
         key = self.settings.openrouter_api_key
         if not key:
             raise RetrievalError
         retries = self.settings.openrouter_max_retries
         for attempt in range(retries + 1):
-            with self.lock:
-                if monotonic() < self.cooldown.get(kind, 0):
-                    raise RetrievalError
-            remaining = deadline - monotonic()
+            if now() < self.cooldown.get(kind, 0):
+                raise RetrievalError
+            remaining = deadline - now()
             if remaining <= 0:
                 raise RetrievalError
             delay = 0.25 * 2**attempt
             try:
-                result = self.client.post(
+                result = await self.client.post(
                     f"{BASE}/{kind}",
                     headers={"Authorization": f"Bearer {key.get_secret_value()}"},
                     json={**body, "provider": {"data_collection": "deny"}},
@@ -102,20 +108,17 @@ class RetrievalClient:
                             else "unknown",
                             cost if _number(cost) and cost >= 0 else "unknown",
                         )
-                    if monotonic() > deadline:
+                    if now() >= deadline:
                         raise RetrievalError
                     return data
                 if result.status_code not in RETRYABLE:
                     raise RetrievalError
                 delay = retry_after(result.headers.get("Retry-After"), delay)
                 if result.status_code == 429:
-                    with self.lock:
-                        self.cooldown[kind] = max(
-                            self.cooldown.get(kind, 0), monotonic() + delay
-                        )
-            if attempt == retries or monotonic() + delay >= deadline:
+                    self.cooldown[kind] = max(self.cooldown.get(kind, 0), now() + delay)
+            if attempt == retries or now() + delay >= deadline:
                 raise RetrievalError
-            sleep(delay)
+            await asyncio.sleep(delay)
         raise RetrievalError
 
 
@@ -123,10 +126,10 @@ class OpenRouterEncoder:
     def __init__(self, api: RetrievalClient):
         self.api = api
 
-    def encode(self, texts: list[str]) -> list[Vector]:
+    async def encode(self, texts: list[str]) -> list[Vector]:
         if not texts:
             return []
-        data = self.api.request(
+        data = await self.api.request(
             "embeddings",
             {
                 "model": self.api.settings.active_embedding_model,
@@ -162,11 +165,11 @@ class OpenRouterReranker:
     def __init__(self, api: RetrievalClient):
         self.api = api
 
-    def score(self, question: str, documents: list[str]) -> list[float]:
+    async def score(self, question: str, documents: list[str]) -> list[float]:
         if not documents:
             return []
         limit = self.api.settings.openrouter_rerank_chars
-        data = self.api.request(
+        data = await self.api.request(
             "rerank",
             {
                 "model": RERANK_MODEL,
@@ -182,3 +185,11 @@ class OpenRouterReranker:
                 raise RetrievalError
             scores.append(float(value))
         return scores
+
+
+async def encode_texts(
+    encoder: Encoder | OpenRouterEncoder, texts: list[str]
+) -> list[Vector]:
+    if isinstance(encoder, OpenRouterEncoder):
+        return await encoder.encode(texts)
+    return await asyncio.to_thread(encoder.encode, texts)

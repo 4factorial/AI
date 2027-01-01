@@ -14,7 +14,12 @@ from psycopg import errors
 from app.config import Settings
 from app.db.repository import Chunk, Repository, vector_literal
 from app.providers import Encoder, LocalEncoder
-from app.retrieval.openrouter import OpenRouterEncoder, RetrievalClient, RetrievalError
+from app.retrieval.openrouter import (
+    OpenRouterEncoder,
+    RetrievalClient,
+    RetrievalError,
+    encode_texts,
+)
 
 TRANSIENT_DB = (
     errors.DeadlockDetected,
@@ -53,10 +58,14 @@ async def retry[T](
 
 
 async def process_batch(
-    repo: Repository, encoder: Encoder, chunks: list[Chunk], retries: int, stats: Stats
+    repo: Repository,
+    encoder: Encoder | OpenRouterEncoder,
+    chunks: list[Chunk],
+    retries: int,
+    stats: Stats,
 ):
     async def encode():
-        vectors = await asyncio.to_thread(encoder.encode, [c.body for c in chunks])
+        vectors = await encode_texts(encoder, [c.body for c in chunks])
         if len(vectors) != len(chunks):
             raise ValueError("Encoder output count mismatch")
         return vectors
@@ -92,7 +101,7 @@ async def process_batch(
 
 async def run_once(
     settings: Settings,
-    encoder: Encoder | None,
+    encoder: Encoder | OpenRouterEncoder | None,
     *,
     dry_run: bool = False,
     limit: int | None = None,
@@ -205,8 +214,8 @@ async def main(args):
         if not settings.database_url:
             print('{"error":"DATABASE_URL required"}', flush=True)
             return 2
-        with httpx.Client(trust_env=False, follow_redirects=False) as client:
-            encoder: Encoder | None = None
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+            encoder: Encoder | OpenRouterEncoder | None = None
             if not args.dry_run:
                 if settings.embedding_provider == "openrouter":
                     encoder = OpenRouterEncoder(RetrievalClient(client, settings))

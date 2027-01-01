@@ -1,5 +1,6 @@
 """Query routing independent of the evaluation corpus and answer keys."""
 
+import asyncio
 import logging
 import re
 from math import hypot, sumprod
@@ -9,6 +10,7 @@ from app.config import QueryMode
 from app.db.repository import vector_literal
 from app.providers import Encoder
 from app.retrieval.conditions import QueryInfo, Route, extract
+from app.retrieval.openrouter import OpenRouterEncoder, RetrievalError
 from app.retrieval.policy import COMPARE, DOCUMENT, LIST, SearchRequest
 
 logger = logging.getLogger("uvicorn.error")
@@ -41,6 +43,9 @@ EXAMPLES: dict[Route, tuple[str, ...]] = {
 }
 
 
+LABELED = [(label, text) for label, items in EXAMPLES.items() for text in items]
+
+
 def rule_route(text: str) -> Route:
     q = text.replace(" ", "")
     if (
@@ -60,10 +65,11 @@ def rule_route(text: str) -> Route:
 
 
 class QueryAnalyzer:
-    def __init__(self, mode: QueryMode, encoder: Encoder | None):
+    def __init__(self, mode: QueryMode, encoder: Encoder | OpenRouterEncoder | None):
         self.mode = mode
         self.encoder = encoder
         self._lock = Lock()
+        self._remote_lock = asyncio.Lock()
         self._kiwi = None
         self._examples: list[tuple[Route, list[float]]] = []
 
@@ -117,25 +123,48 @@ class QueryAnalyzer:
     def _load_examples(self) -> None:
         with self._lock:
             if not self._examples:
-                if self.encoder is None:
+                if self.encoder is None or isinstance(self.encoder, OpenRouterEncoder):
                     raise ValueError("Query embeddings required")
-                examples = [
-                    (label, text) for label, items in EXAMPLES.items() for text in items
-                ]
-                vectors = self.encoder.encode([t for _, t in examples])
-                for v in vectors:
-                    vector_literal(v)
-                self._examples = [
-                    (label, v) for (label, _), v in zip(examples, vectors, strict=True)
-                ]
+                self._store_examples(self.encoder.encode([t for _, t in LABELED]))
+
+    def _store_examples(self, vectors: list[list[float]]) -> None:
+        for v in vectors:
+            vector_literal(v)
+        self._examples = [
+            (label, v) for (label, _), v in zip(LABELED, vectors, strict=True)
+        ]
+
+    def _uses_examples(self, route: Route) -> bool:
+        return self.mode == "embedding" or (
+            self.mode not in ("morphology", "rules", "off") and route == "single"
+        )
+
+    async def analyze_async(
+        self, request: SearchRequest, vector: list[float] | None
+    ) -> QueryInfo:
+        # A cancelled first request must not leave a paid example batch running.
+        if (
+            isinstance(self.encoder, OpenRouterEncoder)
+            and vector is not None
+            and not self._examples
+            and self._uses_examples(rule_route(request.question))
+        ):
+            budget = self.encoder.api.settings.retrieval_timeout_seconds
+            try:
+                async with asyncio.timeout(budget), self._remote_lock:
+                    if not self._examples:
+                        self._store_examples(
+                            await self.encoder.encode([t for _, t in LABELED])
+                        )
+            except (TimeoutError, RetrievalError, ValueError):
+                vector = None
+        return await asyncio.to_thread(self.analyze, request, vector)
 
     def _classify(self, text: str, vector: list[float] | None) -> Route:
         if self.mode == "morphology":
             return self._morphology(text)
         route = rule_route(text)
-        if self.mode in ("rules", "off") or (
-            route != "single" and self.mode != "embedding"
-        ):
+        if not self._uses_examples(route):
             return route
         if vector is None:
             raise ValueError("No question embedding")

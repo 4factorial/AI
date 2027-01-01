@@ -13,7 +13,12 @@ from app.db.repository import vector_literal
 from app.providers import Encoder
 from app.retrieval.bm25 import BM25
 from app.retrieval.conditions import QueryInfo, check
-from app.retrieval.openrouter import OpenRouterReranker, RetrievalError
+from app.retrieval.openrouter import (
+    OpenRouterEncoder,
+    OpenRouterReranker,
+    RetrievalError,
+    encode_texts,
+)
 from app.retrieval.policy import Plan, SearchRequest, plan_for
 from app.retrieval.reranker import Reranker
 from app.retrieval.store import Evidence, index_chunks, rank
@@ -39,10 +44,10 @@ class Retriever:
     def __init__(
         self,
         database: Database,
-        encoder: Encoder | None,
+        encoder: Encoder | OpenRouterEncoder | None,
         ttl: float = 60,
         *,
-        reranker: Reranker | None = None,
+        reranker: Reranker | OpenRouterReranker | None = None,
         mode: Literal["off", "fixed", "adaptive"] = "off",
         candidates: int = 20,
         query_mode: QueryMode = "off",
@@ -77,9 +82,7 @@ class Retriever:
         vector = None
         if self.encoder is not None:
             try:
-                vectors = await asyncio.to_thread(
-                    self.encoder.encode, [request.question]
-                )
+                vectors = await encode_texts(self.encoder, [request.question])
                 (vector,) = vectors
                 vector_literal(vector)
             except RetrievalError:
@@ -88,7 +91,7 @@ class Retriever:
                 raise InvalidQueryVector from exc
         info = None
         if self.analyzer.mode != "off":
-            info = await asyncio.to_thread(self.analyzer.analyze, request, vector)
+            info = await self.analyzer.analyze_async(request, vector)
         plan = plan_for(request, info)
         if vector is None:
             plan = plan.model_copy(update={"bm25_weight": 1.0})
@@ -165,6 +168,10 @@ class Retriever:
     ) -> list[float]:
         if self.reranker is None:
             raise RuntimeError("Missing reranker")
+        if isinstance(self.reranker, OpenRouterReranker):
+            budget = self.reranker.api.settings.retrieval_timeout_seconds
+            async with asyncio.timeout(budget), self._rerank_slot:
+                return await self.reranker.score(question, [h.body for h in hits])
         # Wait on the event loop, not inside a worker shared with BM25 and encoding.
         loop = asyncio.get_running_loop()
         await self._rerank_slot.acquire()
