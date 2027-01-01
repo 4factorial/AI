@@ -2,7 +2,6 @@
 
 import asyncio
 import math
-import re
 import time
 from email.utils import parsedate_to_datetime
 from typing import Literal
@@ -10,7 +9,6 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, Field
 
-from app.analysis.notice import CONTACT
 from app.config import Settings
 from app.generation.provider import (
     Completion,
@@ -20,10 +18,10 @@ from app.generation.provider import (
     Unavailable,
     record_usage,
 )
+from app.privacy import mask_text
 
 URL = "https://openrouter.ai/api/v1/chat/completions"
 RETRYABLE = {429, 502, 503, 504}
-STUDENT_ID = re.compile(r"(?<!\d)20\d{8}(?!\d)")
 
 
 class Usage(BaseModel):
@@ -64,11 +62,11 @@ def retry_after(value: str | None, default: float) -> float:
 def payload(model: str, request: Request) -> dict:
     # The source excerpts were filtered at prompt construction. Also cover
     # the question and any computed text before crossing the network boundary.
-    prompt = STUDENT_ID.sub("[비공개]", CONTACT.sub("[비공개]", request.prompt))
+    prompt = mask_text(request.prompt)
     body = {
         "model": model,
         "messages": [
-            {"role": "system", "content": request.system},
+            {"role": "system", "content": mask_text(request.system)},
             {"role": "user", "content": prompt},
         ],
         "temperature": 0,

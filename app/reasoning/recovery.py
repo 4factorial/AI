@@ -7,8 +7,8 @@ from datetime import date
 
 from app.analysis.dates import compact as date_text
 from app.analysis.dates import parse_window
-from app.analysis.notice import CONTACT
 from app.config import RecoveryMode
+from app.privacy import mask_text
 from app.reasoning.context import Context, Passage, adjacent, read_context
 from app.reasoning.engine import (
     QUOTED,
@@ -86,7 +86,8 @@ def _source(
         pattern = r"(?:수업|강의|수학|운영|교육)\s*기간"
     else:
         pattern = r"(?:신청|지원|접수|제출)\s*(?:기간|기한|마감|대상\s*및\s*기한)"
-    match = re.search(pattern, part.body) or re.search(r"20\d\d[./-]", part.body)
+    body = mask_text(part.body)
+    match = re.search(pattern, body) or re.search(r"20\d\d[./-]", body)
     offset = max(0, match.start() - 20) if match else 0
     return RecoverySource(
         analysis_id=hit.analysis_id,
@@ -95,7 +96,7 @@ def _source(
         origin=part.origin,
         source_url=part.source_url,
         locator=part.locator,
-        excerpt=CONTACT.sub("[비공개]", part.body[offset : offset + 220]),
+        excerpt=body[offset : offset + 220],
         inferred_dates=notes,
     )
 

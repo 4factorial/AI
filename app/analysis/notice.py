@@ -4,6 +4,7 @@ import re
 import unicodedata
 
 from app.analysis.dates import EMPTY, application_window, compact
+from app.privacy import CONTACT
 from app.schemas import NoticeAnalysis, NoticeText
 
 CATEGORIES = (
@@ -81,10 +82,6 @@ def is_boundary(value: str, heading: re.Match[str], field: str) -> bool:
     return True
 
 
-CONTACT = re.compile(
-    r"(?<!\d)(?:01[016789][- .]?\d{3,4}[- .]?\d{4}|\d{6}[- ]?[1-8]\d{6})(?!\d)"
-    r"|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"
-)
 METHOD_HINT = re.compile(
     r"신청|제출|접수|방문|온라인|오프라인|메일|포털|홈페이지|우편|QR|폼|시스템|링크|등록|https?://|현장|송부|별도|업로드|누리집|클릭|인터넷|접속|선착순",
     re.IGNORECASE,

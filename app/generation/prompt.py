@@ -1,10 +1,10 @@
 import json
 from dataclasses import dataclass
 
-from app.analysis.notice import CONTACT
 from app.config import AnswerMode
 from app.generation.coverage import CHECKS, needs_explanation
 from app.generation.provider import Request
+from app.privacy import mask_text
 from app.reasoning.engine import ReasonRequest, ReasonResult
 from app.retrieval.store import Evidence
 
@@ -59,9 +59,9 @@ def build(req: ReasonRequest, result: ReasonResult, mode: AnswerMode) -> Context
         sources.append(
             [
                 i,
-                CONTACT.sub("[비공개]", hit.title)[:140],
+                mask_text(hit.title)[:140],
                 hit.origin,
-                CONTACT.sub("[비공개]", text)[:budget],
+                mask_text(text)[:budget],
             ]
         )
     suffix = []
@@ -107,7 +107,7 @@ def build(req: ReasonRequest, result: ReasonResult, mode: AnswerMode) -> Context
             "기준일 "
             + req.today.isoformat()
             + (" " + req.at.isoformat() if req.at else ""),
-            "질문 " + encode(req.question),
+            "질문 " + encode(mask_text(req.question)),
             *suffix,
         ]
     )
