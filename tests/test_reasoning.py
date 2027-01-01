@@ -869,3 +869,35 @@ async def test_course_bullet_cannot_hide_other_end_dates(tail):
         "수업 종료는 언제야?", f"수업 기간: 2028-02-28 ~ 2028-03-01\n{tail}"
     )
     assert result.status == "insufficient"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "field", ["- 종료일", "종강", "· 수업 종료일", "강의 종료 시각", "- 개강일"]
+)
+@pytest.mark.parametrize(
+    "question", ["수업 종료는 언제야?", "수업 시작부터 종료까지 며칠?"]
+)
+async def test_course_schedule_rejects_conflicting_endpoint_fields(field, question):
+    result = await solve(
+        question, f"수업 기간: 2028-02-28 ~ 2028-03-01\n{field}: 2028-03-04"
+    )
+    assert result.status == "insufficient" and result.value is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ("종료일: 2028-03-01", "2028-03-01"),
+        ("종강: 3월 1일", "2028-03-01"),
+        ("신청 종료일: 2028-02-25", "2028-03-01"),
+        ("담당교수: 가상교수\n- 종료일: 2028-03-04", None),
+        ("시작일: 2028-02-28\n- 종강일: 2028-03-04", None),
+    ],
+)
+async def test_repeated_course_end_must_agree_even_after_metadata(extra, expected):
+    result = await solve(
+        "수업 종료는 언제야?", f"수업 기간: 2028-02-28 ~ 2028-03-01\n- {extra}"
+    )
+    assert result.value == expected

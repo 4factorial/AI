@@ -465,3 +465,26 @@ def test_extension_keeps_its_date_before_bracketed_next_field(following):
 def test_conditional_note_is_not_an_independent_field(note):
     result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 2026-12-10) {note}")
     assert result.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "대학 추천기한: 2026-12-12",
+        "- 소속대학 추천 마감일: 2026-12-12",
+        "(대학 추천자 명단 제출기한: 2026-12-12)",
+        "추천 대상자 명단 제출 마감: 2026-12-12",
+        "학교 추천 공문 제출기한 2026-12-12",
+    ],
+)
+def test_extended_student_deadline_is_independent_of_admin(field):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 2026-12-10)\n{field}")
+    assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize("label", ["개강일", "수업 종료일", "등록금 납부기한"])
+def test_course_or_payment_date_does_not_change_extended_deadline(label):
+    result = analyze(
+        f"신청기간: 12월 2일 ~ 12월 8일 (연장: 12월 10일)\n{label}: 12월 12일"
+    )
+    assert result.application_end_at.date() == date(2026, 12, 10)
