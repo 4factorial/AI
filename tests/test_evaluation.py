@@ -604,3 +604,21 @@ def test_explaining_an_operand_does_not_change_the_difference(text):
         q = item(value=v, reference=f"{v}일", question="두 기간의 차이는 며칠입니까?")
         result = evaluate(q, response(answer=text), 0.99, True)
         assert result[4].passed is result[-1].passed is (v == 3)
+
+
+@pytest.mark.parametrize(
+    "text,correct",
+    [
+        ("동관은 5일, 서관은 9일입니다. 즉 4일입니다.", True),
+        ("동관은 5일, 서관은 9일입니다. 즉 5일입니다.", False),
+        ("동관은 5일, 서관은 9일입니다.\n즉 4일입니다.", True),
+        ("동관은 5일, 서관은 9일입니다. 즉 4일입니다. 즉 5일입니다.", False),
+        ("동관은 5일 남았습니다. 서관은 9일 남았습니다. 다시 말해 4일입니다.", True),
+        ("동관은 5일, 서관은 9일입니다. 차이는 4일입니다. 즉 5일입니다.", False),
+        ("동관은 5일이고 서관은 1주일, 즉 7일입니다. 차이는 2일입니다.", False),
+    ],
+)
+def test_summary_after_operands_and_explicit_restatements(text, correct):
+    q = item(question="두 기간의 차이는?", value=4, reference="4일")
+    result = evaluate(q, response(answer=text), 0.99, not correct)
+    assert result[4].passed is result[-1].passed is correct
