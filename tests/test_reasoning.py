@@ -809,3 +809,34 @@ async def test_explicit_reference_keeps_question_intent(question, value, unit):
 async def test_explicit_start_of_countdown():
     result = await solve("2028-02-28 15:30부터 마감까지 몇 시간?")
     assert (result.value, result.unit) == (48, "시간")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tail", ["또는 2028-03-02 15:30", "(혹은 3월 2일)", " / 2일", "변경 예정"]
+)
+@pytest.mark.parametrize("unit", ["며칠", "몇 시간", "몇 분"])
+async def test_ambiguous_course_does_not_supply_duration(tail, unit):
+    result = await solve(
+        f"수업 시작부터 종료까지 {unit}?",
+        f"수업 기간: 2028-02-28 09:00 ~ 2028-03-01 15:00 {tail}",
+    )
+    assert result.status == "insufficient" and result.value is None
+
+
+@pytest.mark.anyio
+async def test_course_minutes_before_separate_interview():
+    result = await solve(
+        "수업 시작부터 종료까지 몇 분?",
+        "수업 기간: 2028-02-28 09:00 ~ 2028-03-01 15:30 (면접: 2028-02-25)",
+    )
+    assert (result.value, result.unit) == (3270, "분")
+
+
+@pytest.mark.anyio
+async def test_teaching_day_count_before_numbered_field_is_not_an_end_date():
+    schedule = "수업 기간: 2028-02-28(월) ~ 2028-03-03(금)"
+    q = "수업 종료는 언제야?"
+    known = await solve(q, schedule + "/ 4일 3. 학번부여: 2028-02-15")
+    assert known.value == "2028-03-03"
+    assert (await solve(q, schedule + "/ 4일")).status == "insufficient"

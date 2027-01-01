@@ -441,3 +441,11 @@ def test_prefix_extension_does_not_hide_an_alternative(extension):
 def test_next_section_is_not_an_alternative_deadline(extension):
     result = analyze("신청 기간: 12월 2일 ~ 12월 8일 " + extension)
     assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize(
+    "following", ["(면접: 12월 12일)", "[발표: 12월 13일]", "· (시험: 12월 15일)"]
+)
+def test_extension_keeps_its_date_before_bracketed_next_field(following):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 2026-12-10) {following}")
+    assert result.application_end_at.date() == date(2026, 12, 10)
