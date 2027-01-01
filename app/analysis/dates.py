@@ -106,7 +106,13 @@ ADMIN_PREFIX = re.compile(
 )
 # Whitespace is removed before parsing. A noun alone (e.g. "심사" in
 # "심사 후 확정 예정") is not enough to end a deadline field.
-FIELD_PREFIX = r"^(?:까지)?[.,/·;:※]*[-–—•▪●○▶■]?[(\[]?"
+# Use the marker only for heading recognition. Never strip a numeric
+# prefix from the text that is checked for a second date or a condition.
+FIELD_PREFIX = (
+    r"^(?:까지)?[.,/·;:※]*[-–—•▪●○▶■]?"
+    r"(?:(?:\d{1,2}|[가나다라마바사아자차카타파하])[.)]|[(\[]\d{1,2}[)\]]|[①-⑳]|"
+    r"\d{1,2}(?=수업|교육|강의|면접|시험|발표|심사|행사))?[(\[]?"
+)
 FIELD = re.compile(FIELD_PREFIX + r"(?P<label>[가-힣A-Za-z·]{1,24})[:：]")
 # Administrative submissions have a separate deadline from student applications.
 ADMIN_SCHEDULE = re.compile(
@@ -174,9 +180,14 @@ def _check_closing_tail(tail: str) -> None:
     if _next_section(tail):
         return
     # Check the entire qualifying note, stopping before another field.
-    note = re.match(r"^(?:까지)?[.,/·;:※]*[(\[]([^()\[\]]*)", tail)
-    if note and re.search(
-        r"후확정|(?:변경|확정|연장|취소|검토)예정|미확정|연장검토|기한미정", note[1]
+    prefix = re.match(FIELD_PREFIX, tail)
+    if (
+        prefix
+        and prefix[0].endswith(("(", "["))
+        and re.search(
+            r"후확정|(?:변경|확정|연장|취소|검토)예정|미확정|연장검토|기한미정",
+            re.split(r"[()\[\]]", tail[prefix.end() :], maxsplit=1)[0],
+        )
     ):
         raise ValueError("conditional deadline")
     rest = tail.removeprefix("까지").lstrip(".,/·;:([※")

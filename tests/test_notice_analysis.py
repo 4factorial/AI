@@ -543,3 +543,20 @@ def test_following_course_fields_do_not_change_repeated_application_dates(schedu
         f"신청기간: 12월 2일~12월 8일 (연장: 12월 10일)\n- 종료일: 12월 10일\n- {schedule}\n- 종료일: 12월 20일"
     )
     assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize("marker", ["2.", "3)", "(2)", "가.", "②", "[3]"])
+def test_numbered_course_field_preserves_extended_deadline(marker):
+    result = analyze(
+        f"신청기간: 2026-12-02~2026-12-08 (연장: 12월 10일)\n{marker} 수업기간: 12월 12일~12월 20일"
+    )
+    assert result.application_end_at.date() == date(2026, 12, 10)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ["2. (수업 종료 후 확정 예정)", "(수업 종료 후 확정 예정)", "또는 12.12", "12.12"],
+)
+def test_heading_markers_do_not_hide_conditions_or_alternatives(tail):
+    result = analyze(f"신청기간: 2026-12-02~2026-12-08 (연장: 12월 10일)\n{tail}")
+    assert result.application_end_at is None
