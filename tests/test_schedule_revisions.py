@@ -1,0 +1,142 @@
+"""Regression checks for timetable replacement, inline scopes and event notices."""
+
+from datetime import date, time
+
+import pytest
+
+from app.analysis.availability import availability
+from app.analysis.notice import analyze_notice
+from app.reasoning.engine import ReasonRequest
+from app.reasoning.facts import Uncertain, deadline
+from app.reasoning.list_query import parse_list
+from app.reasoning.open_list import batch, resolve
+from app.retrieval.catalog import Listing
+from app.retrieval.store import Evidence
+from app.schemas import NoticeText
+
+POSTED = date(2028, 2, 24)
+THU = date(2028, 3, 2)
+SAT = date(2028, 3, 4)
+PERIOD = "신청기간: 2028-03-01~2028-03-05"
+WEEKLY = PERIOD + "\n평일 09:00~18:00\n주말 10:00~14:00"
+TITLE = "교내 바람 공모전"
+
+
+def select(body, day, at, changes=(), attachment=None):
+    query = parse_list(
+        ReasonRequest(question="현재 접수 중인 공모전", today=day, at=at)
+    )
+    assert query
+    rows = [Listing(71, "general", TITLE, POSTED.isoformat(), body, attachment)]
+    for i, change in enumerate(changes):
+        rows.append(
+            Listing(
+                72 + i, "general", "[수정] " + TITLE, f"2028-03-0{i + 1}", change, None
+            )
+        )
+    return resolve([v for _, v in batch(rows, query)], query)
+
+
+@pytest.mark.parametrize(
+    "clock", ["접수시간: 10:00~18:00", "신청시간: 매일 10:00~18:00"]
+)
+def test_daily_clock_replaces_old_weekly_schedule(clock):
+    revision = "신청 마감: 2028-03-08\n" + clock
+    assert not select(WEEKLY, SAT, time(17))
+    assert select(WEEKLY, SAT, time(17), [revision]).ids == (71, 72)
+    assert not select(WEEKLY, THU, time(9, 30), [revision])
+    assert select(WEEKLY, SAT, time(18), [revision])
+    assert not select(WEEKLY, SAT, time(18, 0, 1), [revision])
+
+
+def test_date_only_change_inherits_last_clock():
+    later = "신청 마감: 2028-03-09 18:00"
+    assert not select(WEEKLY, SAT, time(17), [later])
+    first = "신청 마감: 2028-03-08\n접수시간: 10:00~18:00"
+    assert select(WEEKLY, SAT, time(17), [first, later]).ids == (71, 72, 73)
+
+
+def test_clock_only_change_needs_prior_date_and_cannot_extend_it():
+    change = "접수시간: 10:00~18:00"
+    match = select(WEEKLY, SAT, time(17), [change])
+    assert match.end.at.date() == date(2028, 3, 5) and match.end.at.time() == time(18)
+    assert not select(WEEKLY, date(2028, 3, 6), time(11), [change])
+    with pytest.raises(Uncertain):
+        select("접수 일정 미정", SAT, time(17), [change])
+
+
+@pytest.mark.parametrize(
+    "warning", ["신청 마감일 미정", "신청 기간 변경 예정", "신청 마감: 2028-02-31"]
+)
+def test_unclear_revision_cannot_reuse_old_date(warning):
+    with pytest.raises(Uncertain):
+        select(WEEKLY, SAT, time(12), ["접수시간: 10:00~18:00\n" + warning])
+
+
+@pytest.mark.parametrize("separator", [" / ", ", ", "; ", " | ", "\n"])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_each_segment_owns_its_break(separator, reverse):
+    rows = [
+        "평일 09:00~18:00 (점심시간 12:00~13:00 제외)",
+        "주말 10:00~14:00 (휴게시간 11:00~11:30 제외)",
+    ]
+    schedule = separator.join(reversed(rows) if reverse else rows)
+    assert select(PERIOD, THU, time(11), attachment=schedule)
+    assert not select(PERIOD, THU, time(12), attachment=schedule)
+    assert not select(PERIOD, SAT, time(11), attachment=schedule)
+    assert select(PERIOD, SAT, time(12), attachment=schedule)
+    assert select(PERIOD, THU, time(13), attachment=schedule)
+
+
+def test_explicit_scope_is_not_overwritten():
+    rules = availability(
+        "평일 09:00~18:00 (매일 점심시간 12:00~13:00 제외) / 주말 10:00~14:00"
+    )
+    assert not rules.allows(THU, time(12, 30))
+    assert not rules.allows(SAT, time(12, 30))
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "면접기간 미정",
+        "면접기간: 미정",
+        "발표기간 추후 공지",
+        "시험기간이 변경 예정",
+        "심사기간 미확정",
+    ],
+)
+def test_independent_event_does_not_hide_application_dates(field):
+    body = PERIOD + f" 매일 09:00~16:00 (점심시간 12:00~13:00 제외, {field})"
+    notice = analyze_notice(NoticeText(title=TITLE, body=body, posted_date=POSTED))
+    assert notice.application_end_at.date() == date(2028, 3, 5)
+    assert (
+        deadline(Evidence.model_construct(body=body), THU).at
+        == notice.application_end_at
+    )
+    assert select(body, THU, time(10)).end.at == notice.application_end_at
+    assert not select(body, THU, time(12))
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "면접기간 미정, 접수 기한 미확정",
+        "신청 마감일 미정 / 시험기간 미정",
+        "면접기간: 미정) (신청기간 변경 예정",
+        "심사 후 확정 예정",
+    ],
+)
+def test_real_deadline_warnings_survive_unrelated_fields(tail):
+    body = PERIOD + f" (점심시간 12:00~13:00 제외, {tail})"
+    with pytest.raises(Uncertain):
+        deadline(Evidence.model_construct(body=body), THU)
+    with pytest.raises(Uncertain):
+        select(body, THU, time(10))
+
+
+def test_extended_deadline_survives_pending_interview():
+    body = PERIOD + " (연장: 3월 7일) (면접기간 미정)"
+    assert deadline(Evidence.model_construct(body=body), THU).at.date() == date(
+        2028, 3, 7
+    )
