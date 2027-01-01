@@ -55,6 +55,7 @@ def create_app(
     reranker: Reranker | OpenRouterReranker | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
+    encoder_slot = asyncio.Semaphore(1)
     local_encoder = None
     if encoder is None and settings.local_embeddings:
         encoder = local_encoder = LocalEncoder(settings)
@@ -117,6 +118,7 @@ def create_app(
                 candidates=settings.reranker_candidates,
                 query_mode=settings.query_mode,
                 adaptive_candidates=settings.adaptive_candidates,
+                encoder_slot=encoder_slot,
             )
             if rag is not None or settings.answer_mode == "off":
                 yield
@@ -260,7 +262,7 @@ def create_app(
         if active is None:
             raise HTTPException(503, "encoder_not_configured")
         try:
-            vectors = await encode_texts(active, payload.input)
+            vectors = await encode_texts(active, payload.input, slot=encoder_slot)
         except RetrievalError:
             raise HTTPException(503, "embedding_unavailable") from None
         if len(vectors) != len(payload.input):

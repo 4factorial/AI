@@ -1,3 +1,6 @@
+import asyncio
+from collections.abc import Callable
+from contextvars import copy_context
 from datetime import date
 from threading import Lock
 from typing import Protocol
@@ -41,3 +44,24 @@ class LocalEncoder:
             return self._model.encode(
                 texts, batch_size=8, normalize_embeddings=True, show_progress_bar=False
             ).tolist()
+
+
+async def run_serialized[T](
+    slot: asyncio.Semaphore, function: Callable[..., T], *args: object
+) -> T:
+    """Queue on the event loop. A running thread owns the slot until it exits."""
+    loop = asyncio.get_running_loop()
+    await slot.acquire()
+    try:
+        job = loop.run_in_executor(None, copy_context().run, function, *args)
+    except BaseException:
+        slot.release()
+        raise
+
+    def finished(done: asyncio.Future[T]) -> None:
+        slot.release()
+        if not done.cancelled():
+            done.exception()  # The caller may have left before the thread failed.
+
+    job.add_done_callback(finished)
+    return await asyncio.shield(job)
