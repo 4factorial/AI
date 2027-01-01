@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from app.analysis.availability import availability
 from app.analysis.dates import application_window
 from app.analysis.notice import CATEGORIES, fields
 from app.retrieval.eligibility import RESTRICTION, Eligibility, Selection, parse
@@ -193,6 +194,7 @@ def check(
                 start
                 and end
                 and start.daily_close is None
+                and availability(body).allows(today, None) is True
                 and start.at.date() < today < end.at.date()
             ):
                 checks["open"] = True

@@ -7,12 +7,14 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from itertools import groupby
 
+from app.analysis.availability import BREAK_SUSPENSION, Availability, availability
 from app.analysis.dates import (
     EMPTY,
     KST,
     Point,
     Window,
     application_window,
+    with_labelled_hours,
 )
 from app.analysis.dates import resolve as resolve_points
 from app.analysis.notice import fields
@@ -74,6 +76,8 @@ class Version:
     method: str | None
     invalid: bool
     until_only: bool
+    hours: Availability
+    clock_only: Point | None
 
 
 def _schedule(
@@ -92,12 +96,15 @@ def _schedule(
         if parsed:
             windows.append((parsed, compact(part)))
     if not windows:
-        return application_window(title, posted, strict=True) or EMPTY, compact(title)
-    if len(windows) == 1:
-        return windows[0]
+        windows.append(
+            (application_window(title, posted, strict=True) or EMPTY, compact(title))
+        )
     try:
         start = resolve_points({a for (a, _), _ in windows if a})
         end = resolve_points({b for (_, b), _ in windows if b})
+        # Even a source with only one date can supply the clock for both.
+        for part in (text, attachment):
+            start, end = with_labelled_hours((start, end), part)
     except ValueError:
         return EMPTY, ""
     return (start, end), " ".join(part for _, part in windows)
@@ -134,7 +141,12 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
     ):
         campus = True
     cancelled = bool(CANCEL.search(heading) or any(STOP.search(x) for x in sources))
-    pending_change = any(PENDING.search(x) for x in sources)
+    # A timed pause does not cancel the rest of the application window.
+    hours = availability(text, attachment)
+    pending_change = any(
+        PENDING.search(BREAK_SUSPENSION.sub("", x) if hours.breaks else x)
+        for x in sources
+    )
     limited = any(LIMIT.search(BENEFIT.sub("", x)) for x in sources)
     (start, end), period = _schedule(text, attachment, row.title, posted)
     until_only = bool(
@@ -146,6 +158,19 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         )
         and not re.search(r"신청예정|접수예정|개시예정|부터접수|부터신청", period)
     )
+    # An explicit invitation with no start date can still have daily hours.
+    # Use the closing date only to parse wall clocks. Never supply a start
+    # date to the version resolver on behalf of the notice.
+    clock_only = None
+    if end and not start and (until_only or revised):
+        try:
+            limit = Point(end.at, False)
+            for part in (text, attachment):
+                limit, end = with_labelled_hours((limit, end), part)
+            if limit.daily_close is not None:
+                clock_only = limit
+        except ValueError:
+            end = None
     invalid = (
         posted == date.min
         or bool(pending_change)
@@ -171,6 +196,8 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         method,
         invalid,
         until_only,
+        hours,
+        clock_only,
     )
 
 
@@ -194,6 +221,8 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
     start = end = campus = method = None
     until_only = False
     sources = []
+    clock = None
+    rule = Availability()
     ambiguous = False
 
     # Same-day originals precede explicitly marked changes. Ignore conflicting
@@ -213,6 +242,8 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
             ambiguous = True
         if v.cancelled and same:
             start = end = campus = method = None
+            clock = None
+            rule = Availability()
             until_only = False
             sources = []
             continue
@@ -223,7 +254,14 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
         ):
             sources = []
         if not v.revised or v.start:
+            clock = v.clock_only or v.start
+            rule = v.hours
             until_only = v.until_only
+        else:
+            # A new daily clock supersedes the previous hours. The original
+            # starting date still bounds eligibility, even after an extension.
+            clock = v.clock_only or clock
+            rule = rule.revised(v.hours)
         start = v.start or (start if v.revised else None)
         end = v.end
         campus = v.campus if v.campus is not None or not v.revised else campus
@@ -248,8 +286,13 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
     for mark in (start, end):
         if mark and day == mark.at.date() and (not mark.timed or query.at is None):
             raise Uncertain
-    if start:
-        within = start.within_hours(query.at)
+    allowed = rule.allows(day, query.at)
+    if allowed is None:
+        raise Uncertain
+    if not allowed:
+        return None
+    if clock:
+        within = clock.within_hours(query.at)
         if within is None:
             raise Uncertain
         if not within:
