@@ -130,7 +130,8 @@ NEXT_SECTION = re.compile(
 )
 # An unqualified bound belongs to its own schedule, not the next one.
 REPEATED_BOUND = re.compile(
-    r"[-–—•▪●○▶■(\[]?(?<![가-힣])(?P<which>시작|개시|종료|끝)"
+    r"[-–—•▪●○▶■(\[]?(?:(?<![가-힣])|(?:접수|신청)(?=(?:시작|종료)(?:시간|시각|일시)))"
+    r"(?P<which>시작|개시|종료|끝)"
     r"(?:일시|일자|일|날짜|시각|시간)?(?:[:：]|(?=\d))"
 )
 OTHER_SCHEDULE = re.compile(
@@ -240,29 +241,108 @@ def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
     return new
 
 
-DAILY = re.compile(r"^[,·]?(?:[(]?(?:매일|일일|(?:접수|신청)시간[:：]?(?:매일)?)|[(])")
+HOURS_LABEL = r"(?:접수|신청)시간[:：]?(?:매일)?"
+DAILY = re.compile(rf"^[-,·•]?[(\[]?(?:매일|일일|{HOURS_LABEL})[:：]?")
+HOURS_LINE = re.compile(rf"^[-•·]?{HOURS_LABEL}[:：]?")
+
+
+HOURS_EXCEPTION = re.compile(
+    r"(?:점심|휴게|휴식)(?:시간)?[^.。]{0,26}(?:제외|중단|불가)|"
+    r"(?:토요일|일요일|주말|공휴일)(?:및공휴일)?(?:제외|휴무|불가)|"
+    r"평일(?:만|에만|매일|(?=오전|오후|\d))"
+)
+
+
+def restricted_hours(text: str) -> bool:
+    """A single daily interval cannot establish availability with breaks or weekday rules."""
+    after_hours = False
+    for raw in text.splitlines():
+        line = compact(raw).lstrip("-•·※")
+        if not line:
+            continue
+        schedule = bool(
+            HOURS_LINE.match(line) or LABEL.search(line) or DAILY.match(line)
+        )
+        if (schedule and HOURS_EXCEPTION.search(line)) or (
+            after_hours and HOURS_EXCEPTION.match(line)
+        ):
+            return True
+        after_hours = schedule
+    return False
+
+
+def _clock_range(value: str, day: date) -> tuple[time, time, str]:
+    anchor = Point(datetime.combine(day, time(), tzinfo=KST), True)
+    opening, tail = point(value, day, anchor)
+    sep = DASH.match(tail)
+    if not sep or not CLOCK.match(tail[sep.end() :]):
+        raise ValueError("missing daily closing time")
+    closing, tail = point(tail[sep.end() :], day, anchor)
+    return opening.at.time(), closing.at.time(), tail
+
+
+def _with_hours(
+    start: Point, end: Point, opening: time, closing: time
+) -> tuple[Point, Point]:
+    if closing < opening:
+        raise ValueError("overnight office hours")
+    if (
+        (start.timed and start.at.time() != opening)
+        or (end.timed and end.at.time() != closing)
+        or start.daily_close not in (None, closing)
+    ):
+        raise ValueError("conflicting daily hours")
+    return (
+        Point(datetime.combine(start.at.date(), opening, KST), True, closing),
+        Point(datetime.combine(end.at.date(), closing, KST), True),
+    )
 
 
 def _daily_range(
     start: Point, end: Point, tail: str, posted: date
 ) -> tuple[Point, Point, str]:
-    # "3.1 ~ 3.5 09:00~16:00" and "3.1 ~ 3.5 매일 09:00~16:00".
-    # A clock attached to *each* date instead indicates a continuous interval.
-    marker = DAILY.match(tail) if not end.timed else None
-    if marker and CLOCK.match(tail[marker.end() :]):
-        if start.timed:
-            raise ValueError("conflicting opening hours")
-        end, tail = point(tail[marker.end() :], posted, Point(end.at, True))
-        if not DASH.match(tail):
-            raise ValueError("missing daily closing time")
+    # An unlabelled "3.1 ~ 3.5 09:00~16:00" leaves 09:00 on the end date.
+    # Do not infer daily hours from two fully timestamped endpoints alone.
     sep = DASH.match(tail)
-    if not end.timed or start.timed or not sep or not CLOCK.match(tail[sep.end() :]):
-        return start, end, tail
-    closing, tail = point(tail[sep.end() :], posted, end)
-    if closing.at < end.at:
-        raise ValueError("overnight office hours")
-    opening = datetime.combine(start.at.date(), end.at.time(), tzinfo=KST)
-    return Point(opening, True, closing.at.time()), closing, tail
+    if end.timed and not start.timed and sep and CLOCK.match(tail[sep.end() :]):
+        closing, tail = point(tail[sep.end() :], posted, end)
+        start, end = _with_hours(
+            start, Point(end.at, False), end.at.time(), closing.at.time()
+        )
+
+    while True:
+        rest = tail.lstrip(")]")
+        marker = DAILY.match(rest)
+        if marker:
+            value = rest[marker.end() :]
+        elif rest.startswith("(") and not end.timed:
+            value = rest[1:]
+        else:
+            break
+        if not CLOCK.match(value):
+            break
+        opening, closing, tail = _clock_range(value, end.at.date())
+        start, end = _with_hours(start, end, opening, closing)
+    return start, end, tail
+
+
+def with_labelled_hours(window: Window, text: str) -> Window:
+    """Apply separately labelled application hours, not unrelated event times."""
+    start, end = window
+    if not start or not end:
+        return window
+    for line in text.splitlines():
+        line = compact(line)
+        marker = HOURS_LINE.match(line)
+        if not marker:
+            continue
+        value = line[marker.end() :]
+        if not CLOCK.match(value):
+            continue
+        opening, closing, tail = _clock_range(value, end.at.date())
+        _check_closing_tail(_skip_date_notes(tail))
+        start, end = _with_hours(start, end, opening, closing)
+    return start, end
 
 
 def parse_window(
@@ -308,10 +388,12 @@ def resolve(points: set[Point]) -> Point | None:
     if not points:
         return None
     dated = {p.at.date() for p in points}
-    timed = {p for p in points if p.timed}
-    if len(dated) != 1 or len(timed) > 1:
+    clocks = {p.at.time() for p in points if p.timed}
+    closes = {p.daily_close for p in points if p.daily_close is not None}
+    if len(dated) != 1 or len(clocks) > 1 or len(closes) > 1:
         raise ValueError("conflicting application dates")
-    return next(iter(timed or points))
+    # A repeated start need not repeat the daily closing restriction.
+    return max(points, key=lambda p: (p.timed, p.daily_close is not None))
 
 
 def merge_bound(expected: Point, value: str) -> Point:
@@ -328,29 +410,19 @@ def merge_bound(expected: Point, value: str) -> Point:
     return merged
 
 
-def _application_field(label: str, value: str, posted: date, strict: bool) -> Window:
-    if not strict:
-        return parse_window(label, value, posted)
+def _split_bounds(value: str) -> tuple[str, list[tuple[str, str]]]:
     # Limit only the scope of repeated labels. The parser still needs the
     # full tail to distinguish a separate event from a conditional extension.
     other = OTHER_SCHEDULE.search(value)
     limit = other.start() if other else len(value)
     fields = list(REPEATED_BOUND.finditer(value, 0, limit))
     if not fields:
-        return parse_window(label, value, posted, strict=True)
-    start, end = parse_window(label, value[: fields[0].start()], posted, strict=True)
+        return value, []
+    details = []
     for i, field in enumerate(fields):
         stop = fields[i + 1].start() if i + 1 < len(fields) else len(value)
-        detail = value[field.end() : stop]
-        if field["which"] in ("시작", "개시"):
-            if start is None:
-                raise ValueError("missing opening date")
-            start = merge_bound(start, detail)
-        else:
-            if end is None:
-                raise ValueError("missing closing date")
-            end = merge_bound(end, detail)
-    return start, end
+        details.append((field["which"], value[field.end() : stop]))
+    return value[: fields[0].start()], details
 
 
 def application_window(
@@ -359,6 +431,7 @@ def application_window(
     """None permits another source. EMPTY indicates conflicting/invalid evidence."""
     s = compact(text)
     starts, ends = set(), set()
+    repeated: list[tuple[str, str]] = []
     try:
         for m in LABEL.finditer(s):
             before = s[max(0, m.start() - 20) : m.start()]
@@ -368,9 +441,11 @@ def application_window(
                 r"수강(?:[(]장바구니[)])?$", before
             ):
                 continue
-            start, end = _application_field(
-                m[0], s[m.end() : m.end() + 100], posted, strict=strict
-            )
+            value = s[m.end() : m.end() + 100]
+            if strict:
+                value, details = _split_bounds(value)
+                repeated.extend(details)
+            start, end = parse_window(m[0], value, posted, strict=strict)
             if start:
                 starts.add(start)
             if end:
@@ -389,6 +464,19 @@ def application_window(
         if not starts and not ends:
             return None
         start, end = resolve(starts), resolve(ends)
+        # A repeated start label may be followed by a closing label that
+        # belongs to the full window, not to that start alone.
+        for which, detail in repeated:
+            if which in ("시작", "개시"):
+                if start is None:
+                    raise ValueError("missing opening date")
+                start = merge_bound(start, detail)
+            else:
+                if end is None:
+                    raise ValueError("missing closing date")
+                end = merge_bound(end, detail)
+        if strict:
+            start, end = with_labelled_hours((start, end), text)
     except ValueError:
         return EMPTY
     if (

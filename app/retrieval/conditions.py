@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from app.analysis.dates import application_window
+from app.analysis.dates import application_window, restricted_hours
 from app.analysis.notice import CATEGORIES, fields
 from app.retrieval.eligibility import RESTRICTION, Eligibility, Selection, parse
 from app.schemas import Contract
@@ -193,6 +193,7 @@ def check(
                 start
                 and end
                 and start.daily_close is None
+                and not restricted_hours(body)
                 and start.at.date() < today < end.at.date()
             ):
                 checks["open"] = True

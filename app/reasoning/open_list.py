@@ -13,6 +13,8 @@ from app.analysis.dates import (
     Point,
     Window,
     application_window,
+    restricted_hours,
+    with_labelled_hours,
 )
 from app.analysis.dates import resolve as resolve_points
 from app.analysis.notice import fields
@@ -83,6 +85,7 @@ def _schedule(
     if posted == date.min:
         return EMPTY, ""
     windows = []
+    undated = []
     for part in (text, attachment):
         if not part:
             continue
@@ -91,13 +94,17 @@ def _schedule(
             return EMPTY, ""
         if parsed:
             windows.append((parsed, compact(part)))
+        else:
+            undated.append(part)
     if not windows:
-        return application_window(title, posted, strict=True) or EMPTY, compact(title)
-    if len(windows) == 1:
-        return windows[0]
+        windows.append(
+            (application_window(title, posted, strict=True) or EMPTY, compact(title))
+        )
     try:
         start = resolve_points({a for (a, _), _ in windows if a})
         end = resolve_points({b for (_, b), _ in windows if b})
+        for part in undated:
+            start, end = with_labelled_hours((start, end), part)
     except ValueError:
         return EMPTY, ""
     return (start, end), " ".join(part for _, part in windows)
@@ -155,6 +162,8 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         or row.analysis_id < 1
         or not end
         or limited
+        or restricted_hours(text)
+        or restricted_hours(attachment)
     )
     method = None
     if query.method:
