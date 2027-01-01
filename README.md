@@ -19,6 +19,8 @@ uv run --locked uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-access-lo
 
 BE의 `AI_BASE_URL`에 `http://127.0.0.1:8001/v1`처럼 `/v1`까지 지정한다. `POST /v1/answer`는 대화방에서 선택한 `board`(`general` 또는 `academic`)를 답변 서비스에 전달한다. 전체 공지는 생략하거나 `null`을 보낸다. 기본값 `ANSWER_MODE=off`에서는 답변 서비스를 주입하지 않으면 503을 반환한다. 로컬 DB와 Ollama를 준비한 뒤 `ANSWER_MODE=hybrid`로 검색·계산·생성을 연결할 수 있다. [요청과 응답 예시](docs/api.md#답변)를 참고한다.
 
+모집 중인 공지를 찾는 질문은 [개방형 목록 검색과 한국 시각 판정](docs/open-list.md)을 참고한다.
+
 ### 로컬 Qwen3 임베딩
 
 기본 서버를 중지하고 키를 설정한 터미널에서 실행한다. 모델을 이미 캐시했다면 다운로드 명령은 생략한다. 첫 요청 때 모델을 메모리에 올리고 이후 요청에서 재사용한다.
