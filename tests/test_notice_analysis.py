@@ -411,3 +411,33 @@ def test_prize_mentioned_as_a_requirement(requirement):
 def test_conflicting_deadline_is_not_exposed_in_notice_fields(suffix):
     result = analyze("신청 기간: 12월 2일 ~ 12월 8일 " + suffix)
     assert result.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "extension",
+    [
+        "(연장: 12월 10일) 또는 12월 11일",
+        "[연장: 12월 10일] 혹은 11일",
+        "(연장: 12월 10일까지) 아니면 12월 12일",
+        "(연장: 12월 10일) (총 9일간) 또는 12월 12일",
+        "(연장: 12월 10일) 재연장: 12월 12일",
+        "(연장: 12월 10일) (기간 재연장: 12월 12일)",
+        "(연장: 12월 10일 12:00) 또는 15:00",
+    ],
+)
+def test_prefix_extension_does_not_hide_an_alternative(extension):
+    result = analyze("신청 기간: 12월 2일 ~ 12월 8일 " + extension)
+    assert result.application_end_at is None
+
+
+@pytest.mark.parametrize(
+    "extension",
+    [
+        "(연장: 12월 10일) - 신청방법: 온라인",
+        "[연장: 12월 10일] 면접: 12월 12일",
+        "(12월 10일로 연장) - 제출처: 교학팀",
+    ],
+)
+def test_next_section_is_not_an_alternative_deadline(extension):
+    result = analyze("신청 기간: 12월 2일 ~ 12월 8일 " + extension)
+    assert result.application_end_at.date() == date(2026, 12, 10)
