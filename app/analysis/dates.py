@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 
@@ -16,6 +17,9 @@ from app.analysis.restrictions import (
     DENIAL,
     PARTICLE,
     REFUSAL,
+    REPLACEMENT,
+    REPLACEMENT_MARKER,
+    RestrictionKind,
     restriction_kind,
 )
 
@@ -303,13 +307,20 @@ BREAK_SCOPE = rf"(?:매일|{DAY_GROUP})(?:에만|만|한정|에는|은|는|에)?
 _TIME_HEADING = r"시간대?"
 _TIME_QUALIFIER = rf"[:：]?[(\[]?(?:(?P<inner>{BREAK_SCOPE})[)\]]?[:：]?)?"
 _TIME_SUFFIX = rf"(?:[(\[](?P<suffix>{BREAK_SCOPE})[)\]])?"
+_BAN_LABEL = rf"(?:접수|신청|운영|이용){PARTICLE}(?:불가(?:능)?|중단|금지)"
+# A clock with its own explicit ban starts a new clause, even after a
+# labelled lunch. Bare clocks still share the preceding heading.
+_LABELLED_SERIES = (
+    rf"{CLOCK_SPAN}(?:{RANGE_SEPARATOR}{CLOCK_SPAN}(?!(?:에는|은|는|에)?{_BAN_LABEL}))*"
+)
 # Treat local prohibitions as pauses. Match the complete clause before
 # extracting weekday sessions, including when the restriction comes last.
 BREAK_CLAUSE = re.compile(
     rf"(?:{HOURS_LABEL})?(?:(?P<scope>{BREAK_SCOPE})[:：]?"
-    rf"(?P<addition>{ADDITION_MARKER})?)?(?:{HOURS_LABEL})?(?:"
+    rf"(?:(?P<addition>{ADDITION_MARKER})|(?P<replacement>{REPLACEMENT_MARKER}))?"
+    rf")?(?:{HOURS_LABEL})?(?:"
     rf"(?:{BREAK_LABEL}|{DENIAL}(?:{_TIME_HEADING})?){_TIME_QUALIFIER}"
-    rf"(?P<after>{CLOCK_SERIES})|"
+    rf"(?P<after>{_LABELLED_SERIES})|"
     rf"(?P<before>{CLOCK_SERIES})(?:[:：]?{BREAK_LABEL}(?=접수|신청|제외|불가|중단|휴무|[)\],;/]|$)"
     rf"|[)\]]?(?:에는|은|는|에)?[:：/·,;]?[(\[]?{DENIAL}))"
     rf"(?:(?:접수|신청)?(?:제외|불가|중단|휴무))?"
@@ -507,12 +518,62 @@ def break_weekdays(
     return days
 
 
+_CLAUSE_LINK = re.compile(
+    rf"{RANGE_SEPARATOR}(?:{ADDITION_MARKER}|{REPLACEMENT_MARKER})?"
+)
+
+
 def continues_break(previous_end: int | None, clause: re.Match[str]) -> bool:
     """A compacted line can have adjacent exclusions without a delimiter."""
     if previous_end is None:
         return False
     gap = clause.string[previous_end : clause.start()].lstrip(")]】").rstrip("([【")
-    return not gap or re.fullmatch(RANGE_SEPARATOR, gap) is not None
+    return not gap or _CLAUSE_LINK.fullmatch(gap) is not None
+
+
+@dataclass
+class BreakGroup:
+    """Only connected clauses of one kind and weekday scope share an update."""
+
+    clauses: list[re.Match[str]]
+    days: frozenset[int]
+    kind: RestrictionKind
+    added: bool
+
+
+def break_groups(
+    matches: Iterable[re.Match[str]], *, leading_addition: bool = False
+) -> Iterator[BreakGroup]:
+    """Resolve prefix, inline and trailing markers before splitting into slots."""
+    group = None
+    for clause in matches:
+        line = clause.string
+        connected = group is not None and continues_break(
+            group.clauses[-1].end(), clause
+        )
+        # A lunch following a Saturday ban can inherit Saturday, but not
+        # the instruction to add the ban instead of replacing it.
+        days = break_weekdays(clause, group.days if group and connected else ALL_DAYS)
+        kind = restriction_kind(clause[0])
+        add = clause["addition"] or ADDITION.search(line, 0, clause.start())
+        change = clause["replacement"] or REPLACEMENT.search(line, 0, clause.start())
+        if (
+            group is None
+            or not connected
+            or group.days != days
+            or group.kind != kind
+            or add
+            or change
+        ):
+            if group is not None:
+                yield group
+            group = BreakGroup([], days, kind, bool(add or leading_addition))
+            leading_addition = False
+        group.clauses.append(clause)
+        if ADDITION_AFTER.match(line[clause.end() : clause.endpos]):
+            group.added = True
+    if group is not None:
+        yield group
 
 
 def _scope_breaks(text: str, days: str) -> str:
@@ -551,7 +612,6 @@ _UNPARSED_CLOSURE = re.compile(
     rf"(?:(?:부터|[~∼～–—-])(?:{CLOCK.pattern}|\d{{1,2}})?)?"
     rf"(?:까지|이후|이전|동안)?[:：]?(?:{DENIAL}|{BREAK_LABEL})"
 )
-_BAN_LABEL = rf"(?:접수|신청|운영|이용){PARTICLE}(?:불가(?:능)?|중단|금지)"
 _BAN_LEAD = re.compile(rf"{_BAN_LABEL}(?:{_TIME_HEADING})?[:：]?")
 _BAN_PREFIX = re.compile(_BAN_LEAD.pattern + "$")
 _INCOMPLETE_BAN = re.compile(rf"{_BAN_LABEL}시간")
@@ -582,22 +642,41 @@ def _collect_breaks(
     dates: str | None,
     days: frozenset[int] | None = None,
     limit: int | None = None,
+    *,
+    leading_addition: bool = False,
 ) -> tuple[int, list[ClosureRule]]:
-    """Keep each matched clause, never the brackets or connectors between them."""
-    rules = [ClosureRule(dates, clause[0], days)]
-    inherited = break_weekdays(clause)
-    if days is not None:
-        inherited &= days
+    """Bind connected clauses to the date before emitting individual rules."""
+    clauses = [clause]
     stop = clause.end()
     while more := BREAK_CLAUSE.search(
         line, stop, len(line) if limit is None else limit
     ):
-        if not continues_break(stop, more) or any(
-            more[name] for name in ("scope", "inner", "suffix")
-        ):
+        if not continues_break(stop, more):
             break
-        rules.append(ClosureRule(dates, more[0], inherited))
+        # A date range can contain multiple weekday rows. A weekday
+        # incompatible with a single date starts a separate schedule.
+        if any(more[name] for name in ("scope", "inner", "suffix")):
+            if not any(clause[name] for name in ("scope", "inner", "suffix")):
+                break
+            if (
+                dates
+                and DAY.fullmatch(dates)
+                and break_weekdays(more).isdisjoint(break_weekdays(clause))
+            ):
+                break
+        clauses.append(more)
         stop = more.end()
+    rules = [
+        ClosureRule(
+            dates,
+            item[0],
+            group.days if days is None else group.days & days,
+            kind=group.kind,
+            added=group.added,
+        )
+        for group in break_groups(clauses, leading_addition=leading_addition)
+        for item in group.clauses
+    ]
     return stop, rules
 
 
@@ -616,9 +695,10 @@ def _dated_line(line: str) -> tuple[str, list[ClosureRule]]:
         if re.search(rf"{LABEL.pattern}[:：]?$", prefix):
             continue
         cursor = _CLOSURE_START.match(line, marker.end()).end()
-        add_marker = re.match(r"추가(?:로|된)?[)\]】]?[:：]?", line[cursor:])
-        if add_marker:
-            cursor += add_marker.end()
+        add_marker = re.match(ADDITION_MARKER, line[cursor:])
+        update = add_marker or re.match(REPLACEMENT_MARKER, line[cursor:])
+        if update:
+            cursor += update.end()
         clause = BREAK_CLAUSE.match(line, cursor)
         ban = _BAN_PREFIX.search(prefix)
         if ban:
@@ -626,8 +706,11 @@ def _dated_line(line: str) -> tuple[str, list[ClosureRule]]:
             prefix = prefix[: ban.start()]
         elif not re.fullmatch(RANGE_SEPARATOR, prefix):
             ban_label = None
+        leading = bool(add_marker or ADDITION.search(prefix))
         if clause:
-            stop, rules = _collect_breaks(line, clause, marker[0])
+            stop, rules = _collect_breaks(
+                line, clause, marker[0], leading_addition=leading
+            )
         elif _INCOMPLETE_BAN.match(line, cursor):
             raise ValueError("incomplete dated closure hours")
         elif full := _ALL_DAY.match(line, cursor):
@@ -661,7 +744,7 @@ def _dated_line(line: str) -> tuple[str, list[ClosureRule]]:
                 raise ValueError("unparsed dated restriction")
             continue
         _check_closure_tail(line[stop:])
-        if add_marker or ADDITION.search(prefix) or ADDITION_AFTER.match(line[stop:]):
+        if not clause and (leading or ADDITION_AFTER.match(line[stop:])):
             rules = [replace(rule, added=True) for rule in rules]
         pieces.append(prefix)
         closures.extend(rules)
@@ -693,7 +776,7 @@ _RESTRICTION = re.compile(
 )
 _CONDITION_CLOCK = re.compile(rf"{CLOCK_SERIES}(?:에는|은|는|에)?$")
 _CONDITION_SCOPE = re.compile(
-    rf"(?:(?P<dates>{CALENDAR.pattern})|(?P<days>{BREAK_SCOPE}))(?:에만|에는|만|은|는|에)?[:：T]?(?:{ADDITION_MARKER})?$"
+    rf"(?:(?P<dates>{CALENDAR.pattern})|(?P<days>{BREAK_SCOPE}))(?:에만|에는|만|은|는|에)?[:：T]?(?:{ADDITION_MARKER}|{REPLACEMENT_MARKER})?$"
 )
 _OPENING_LABEL = re.compile(rf"(?:매일|일일|{HOURS_LABEL})[:：]?$")
 _EXCEPTION_LINK = re.compile(

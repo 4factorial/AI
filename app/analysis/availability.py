@@ -18,10 +18,9 @@ from app.analysis.dates import (
     UNCLEAR_HOURS,
     Week,
     Window,
-    break_weekdays,
+    break_groups,
     clock_range,
     clock_ranges,
-    continues_break,
     schedule_fields,
     schedule_line,
     weekday_clock,
@@ -29,11 +28,8 @@ from app.analysis.dates import (
     weekly_schedule,
 )
 from app.analysis.restrictions import (
-    ADDITION,
-    ADDITION_AFTER,
     BREAK,
     RestrictionKind,
-    restriction_kind,
 )
 
 DAYS = re.compile(
@@ -150,40 +146,24 @@ class Availability:
 def _breaks(line: str) -> tuple[str, set[Break]]:
     """Separate admission weekdays from day qualifiers on individual breaks."""
     pauses = set()
-    group: list[Break] = []
-    previous_end = None
-    previous_days = ALL_DAYS
-    for clause in BREAK_CLAUSE.finditer(line):
-        continued = continues_break(previous_end, clause)
-        fallback = previous_days if continued else ALL_DAYS
-        days = break_weekdays(clause, fallback)
-        value = clause["before"] or clause["after"]
-        slots, tail = clock_ranges(date.min, *clock_range(value, date.min))
-        if not days or tail or any(a >= b for a, b in slots):
-            raise ValueError("ambiguous break")
-        # An unparsed following range is not proof that later hours are open.
-        rest = line[clause.end() :]
-        if PENDING_BREAK.match(rest):
-            raise ValueError("uncertain exclusion")
-        if (extra := EXTRA_CLOCK.match(rest)) and not BREAK_CLAUSE.match(
-            rest[extra.end() :]
-        ):
-            raise ValueError("incomplete break")
-        kind = restriction_kind(clause[0])
-        # An addition marker qualifies the connected group on either side.
-        # Finish that group before a separate field or different restriction.
-        if group and (not continued or group[-1].kind != kind):
-            pauses.update(group)
-            group = []
-        added = bool(group and group[0].added) or bool(
-            clause["addition"] or ADDITION.search(line, 0, clause.start())
-        )
-        if ADDITION_AFTER.match(rest):
-            group = [replace(item, added=True) for item in group]
-            added = True
-        group.extend(Break(days, a, b, kind=kind, added=added) for a, b in slots)
-        previous_days, previous_end = days, clause.end()
-    pauses.update(group)
+    for group in break_groups(BREAK_CLAUSE.finditer(line)):
+        for clause in group.clauses:
+            value = clause["before"] or clause["after"]
+            slots, tail = clock_ranges(date.min, *clock_range(value, date.min))
+            if not group.days or tail or any(a >= b for a, b in slots):
+                raise ValueError("ambiguous break")
+            # An unparsed following range is not proof that later hours are open.
+            rest = line[clause.end() :]
+            if PENDING_BREAK.match(rest):
+                raise ValueError("uncertain exclusion")
+            if (extra := EXTRA_CLOCK.match(rest)) and not BREAK_CLAUSE.match(
+                rest[extra.end() :]
+            ):
+                raise ValueError("incomplete break")
+            pauses.update(
+                Break(group.days, a, b, kind=group.kind, added=group.added)
+                for a, b in slots
+            )
     remaining = BREAK_CLAUSE.sub("", line)
     if BREAK.search(remaining) or UNCLEAR_HOURS.search(remaining):
         raise ValueError("unspecified break")
@@ -290,7 +270,10 @@ def availability(
                 if unrelated or not (
                     BREAK.match(line)
                     or BREAK_CLAUSE.match(line)
-                    or (line.startswith("추가") and BREAK_CLAUSE.search(line))
+                    or (
+                        line.startswith(("추가", "변경", "교체"))
+                        and BREAK_CLAUSE.search(line)
+                    )
                     or explicit_day
                     or UNCLEAR_HOURS.search(line)
                 ):
