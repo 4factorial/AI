@@ -1,0 +1,42 @@
+name: AI 성능 실험
+description: 비교 조건과 채택 기준을 기록합니다.
+title: "test: "
+body:
+  - type: markdown
+    attributes:
+      value: 공개 이슈입니다. 개인정보, 접속 정보, 원문, 평가 문항과 정답은 제외해 주세요.
+  - type: textarea
+    id: hypothesis
+    attributes:
+      label: 가설
+      description: 어떤 변경으로 어떤 오류를 줄일지 작성
+    validations:
+      required: true
+  - type: textarea
+    id: baseline
+    attributes:
+      label: 기준 조합과 후보
+      description: 모델과 검색 방식, 변경 변수와 고정 변수
+    validations:
+      required: true
+  - type: textarea
+    id: dataset
+    attributes:
+      label: 평가 계획
+      description: 데이터셋 버전과 문항 수, 정답 분리 방법
+    validations:
+      required: true
+  - type: textarea
+    id: metrics
+    attributes:
+      label: 지표와 채택 기준
+      description: 정답률, 출처 일치율, 응답 시간, 토큰 수 등
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: 실험 후 결과
+      description: 집계 결과와 채택 여부
+    validations:
+      required: false
