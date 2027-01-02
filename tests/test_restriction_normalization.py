@@ -1,6 +1,6 @@
 """Semantic identity of a ban is separate from its time, scope and update mode."""
 
-from datetime import date, time
+from datetime import date, time, timedelta
 from itertools import product
 
 import pytest
@@ -180,7 +180,17 @@ def test_meal_provided_does_not_set_a_lunch_break():
     assert select("10:00~11:00 접수 불가", "안내: 중식 제공", 12)
 
 
-def test_replacement_and_addition_matrix():
+@pytest.mark.parametrize(
+    "scope,days",
+    [
+        ("", range(7)),
+        ("평일", range(5)),
+        ("주말", (5, 6)),
+        ("토요일", (5,)),
+        ("월·수·금", (0, 2, 4)),
+    ],
+)
+def test_replacement_and_addition_matrix(scope, days):
     """Exercise both directions for each pair of accepted phrases."""
     groups = [
         [
@@ -202,7 +212,7 @@ def test_replacement_and_addition_matrix():
     cases = [(i, form) for i, group in enumerate(groups) for form in group]
     originals = {form: availability(form.format("10:00~11:00")) for _, form in cases}
     changes = {
-        (form, marker): availability(marker + form.format("14:00~15:00"))
+        (form, marker): availability(scope + " " + marker + form.format("14:00~15:00"))
         for _, form in cases
         for marker in ("", "추가 ")
     }
@@ -210,11 +220,130 @@ def test_replacement_and_addition_matrix():
         cases, cases, ("", "추가 ")
     ):
         result = originals[old].revised(changes[new, marker])
-        replaces = old_group == new_group and not marker
-        for at, expected in (
-            (time(10, 30), replaces),
-            (time(11), True),
-            (time(14, 30), False),
-            (time(15), True),
-        ):
-            assert result.allows(THU, at) is expected, (old, marker + new, at)
+        for offset in range(7):
+            day = THU + timedelta(days=offset)
+            active = day.weekday() in days
+            replaces = active and old_group == new_group and not marker
+            for at, expected in (
+                (time(10, 30), replaces),
+                (time(11), True),
+                (time(14, 30), not active),
+                (time(15), True),
+            ):
+                assert result.allows(day, at) is expected, (old, marker + new, day, at)
+
+
+@pytest.mark.parametrize(
+    "full,timed",
+    [
+        ("접수 금지: 2028-03-04 종일", "신청 금지"),
+        ("접수 불가일: 2028-03-04", "신청 불가"),
+        ("신청 중단일: 2028-03-04", "접수 중단"),
+        ("접수 중단: 2028-03-04 하루 종일", "신청 중단"),
+        ("신청 불가능일: 2028-03-04", "접수 금지"),
+    ],
+)
+@pytest.mark.parametrize("attachment", [False, True])
+def test_all_day_change_in_list_answer(full, timed, attachment):
+    change = "2028-03-04 14:00~15:00 " + timed
+    assert select(full, change, 10, SAT, attachment=attachment).ids == (51, 52)
+    assert not select(full, change, 14, SAT, attachment=attachment)
+    assert select(full, change, 15, SAT, attachment=attachment)
+    assert not select(change, full, 10, SAT, attachment=attachment)
+    assert select(change, full, 10, THU, attachment=attachment)
+
+
+def test_dated_restriction_matrix():
+    """A timed amendment releases the rest of the day only for the same kind."""
+    groups = [
+        ("신청 금지", ["접수 불가일: {}", "신청 금지: {} 종일", "{} 종일 신청 불가능"]),
+        ("접수 중단", ["신청 중단일: {}", "접수 중단: {} 하루 종일"]),
+        ("휴무", ["휴관일: {}", "{} 종일 휴무"]),
+        ("운영 금지", ["운영 불가일: {}", "운영 금지: {} 종일"]),
+        ("운영 중단", ["운영 중단일: {}", "운영 중단: {} 종일"]),
+        ("이용 금지", ["이용 금지일: {}", "이용 불가: {} 종일"]),
+        ("이용 중단", ["이용 중단일: {}", "이용 중단: {} 종일"]),
+    ]
+    window = application_window(PERIOD, THU, strict=True)
+    originals = [
+        (kind, availability(form.format(SAT), window=window))
+        for kind, forms in groups
+        for form in forms
+    ]
+    changes = [
+        (
+            kind,
+            marker,
+            availability(f"{marker}{SAT} 14:00~15:00 {kind}", inherit_start=True),
+        )
+        for kind, _ in groups
+        for marker in ("", "추가 ")
+    ]
+    for (old, original), (new, marker, change) in product(originals, changes):
+        revised = original.revised(change, window=window)
+        assert revised.allows(SAT, time(10)) is (old == new and not marker), (
+            old,
+            new,
+            marker,
+        )
+        assert revised.allows(SAT, time(14)) is False
+        assert revised.allows(THU, time(14)) is True
+
+
+@pytest.mark.parametrize("heading", ["매일", "일일", "신청 시간:", "접수 시간:"])
+@pytest.mark.parametrize("separator", [" / ", ", ", "; ", " · ", " | ", " ", "\n"])
+@pytest.mark.parametrize(
+    "label",
+    [
+        "휴무",
+        "휴관",
+        "접수 불가 시간:",
+        "접수 불가 시간대:",
+        "신청 중단",
+        "점심시간",
+        "휴게시간",
+    ],
+)
+def test_daily_hours_then_restriction(heading, separator, label):
+    text = f"신청기간: 2028-03-01~2028-03-12\n{heading} 09:00~17:00{separator}{label} 10:00~11:00"
+    start, end = application_window(text, THU, strict=True)
+    assert start.at.time() == time(9) and end.at.time() == time(17)
+    rule = availability(text, window=(start, end))
+    assert rule.allows(THU, time(9)) is True
+    assert rule.allows(THU, time(10)) is False
+    assert rule.allows(THU, time(11)) is True
+
+
+@pytest.mark.parametrize("marker", ["추가", "추가로", "(추가)", "[추가]", "추가:"])
+def test_weekday_addition_scopes_the_entire_list(marker):
+    old = "10:00~11:00 접수 불가"
+    new = f"토요일 {marker} 14:00~15:00 신청 불가, 15:30~16:00 접수 금지"
+    assert not select(old, new, 10, SAT)
+    for hour in (14, 15):
+        assert not select(old, new, hour, SAT)
+        assert select(old, new, hour, THU)
+
+
+def test_split_sessions_are_preserved_before_a_break():
+    text = "신청기간: 2028-03-01~2028-03-12 매일 09:00~12:00 / 13:00~17:00 / 휴무 10:00~11:00"
+    start, end = application_window(text, THU, strict=True)
+    assert start.sessions == ((time(9), time(12)), (time(13), time(17)))
+    assert end.at.time() == time(17)
+    assert not availability(text).allows(THU, time(10))
+
+
+def test_closure_with_redundant_refusal_inside_daily_hours():
+    body = PERIOD + " 휴무 10:00~11:00 접수 불가"
+    start, end = application_window(body, THU, strict=True)
+    assert start.at.time() == time(9) and end.at.time() == time(17)
+    rule = availability(body)
+    assert rule.allows(THU, time(9)) is True
+    assert rule.allows(THU, time(10)) is False
+    assert rule.allows(THU, time(11)) is True
+
+
+def test_adjacent_bans_with_distinct_clocks_remain_closed():
+    rule = availability("매일 10:00~11:00 휴무 14:00~15:00 접수 불가")
+    assert rule.allows(THU, time(10)) is False
+    assert rule.allows(THU, time(12)) is True
+    assert rule.allows(THU, time(14)) is False
