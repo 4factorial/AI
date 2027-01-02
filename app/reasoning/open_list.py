@@ -95,7 +95,7 @@ def _schedule(
     if posted == date.min:
         return EMPTY, ""
     try:
-        (text, attachment), week = weekly_schedule(text, attachment)
+        (text, attachment), week, _ = weekly_schedule(text, attachment)
     except ValueError:
         return EMPTY, ""
     windows = []
@@ -155,7 +155,6 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         campus = True
     cancelled = bool(CANCEL.search(heading) or any(STOP.search(x) for x in sources))
     # A timed pause does not cancel the rest of the application window.
-    hours = availability(text, attachment)
     pending_change = SUSPENSION.search(heading) or any(
         PENDING.search(x) for x in sources
     )
@@ -163,6 +162,9 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         LIMIT.search(without_event_updates(BENEFIT.sub("", x))) for x in sources
     )
     (start, end), period = _schedule(text, attachment, row.title, posted)
+    hours = availability(
+        text, attachment, window=(start, end), inherit_start=revised and start is None
+    )
     until_only = bool(
         not start
         and not revised
@@ -299,7 +301,11 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
                         clock,
                         at=datetime.combine(start.at.date(), clock.at.time(), KST),
                     )
-            rule = rule.revised(v.hours, replaces_clock=v.clock_only is not None)
+            rule = rule.revised(
+                v.hours,
+                replaces_clock=v.clock_only is not None,
+                window=(start, v.end or end),
+            )
         if v.end is not None:
             end = v.end
         elif v.clock_only and v.clock_only.daily_close is not None and end:

@@ -5,6 +5,8 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
+from app.analysis.closure_dates import ALTERNATIVE_DATES, CALENDAR, DatedClosure
+
 KST = timezone(timedelta(hours=9))
 LABEL = re.compile(
     r"(?:(?:신청|접수|지원|제출|모집|등록|신청접수|신청및접수|참가신청|원서접수)"
@@ -165,7 +167,8 @@ EXTENSION = re.compile(
 def _next_section(tail: str) -> bool:
     heading = re.sub(FIELD_PREFIX, "", tail, count=1)
     if (
-        ADMIN_SCHEDULE.match(tail)
+        FIELD_BOUNDARY.match(tail)
+        or ADMIN_SCHEDULE.match(tail)
         or LABEL.match(heading)
         or OTHER_SCHEDULE.match(heading)
     ):
@@ -361,6 +364,13 @@ FIELD_BOUNDARY = re.compile(
 )
 
 
+# Split fields before applying any application-specific calendar rules.
+SCHEDULE_BOUNDARY = re.compile(
+    rf"[,/·;|–—-](?=(?:{OTHER_FIELD}|신청|접수)(?:시간|일정|일시|기간|장소|방법)"
+    r"|(?:신청|접수)(?:중단|불가|금지)시간(?:대)?[:：])"
+)
+
+
 def weekday_clock(line: str) -> str | None:
     if not DAY_PREFIX.match(line) or BREAK_FIELD.match(line):
         return None
@@ -438,7 +448,228 @@ def _scope_breaks(text: str, days: str) -> str:
     return BREAK_CLAUSE.sub(scope_break, text)
 
 
-def weekly_schedule(*sources: str) -> tuple[tuple[str, ...], Week]:
+# Pull dated exceptions out before extracting operating hours. Otherwise
+# an exception date can look like another deadline or lose its date entirely.
+_CLOSURE_START = re.compile(
+    r"(?:에한해|에만|에는|한정|만|은|는|에)?[)\]】]?[:：T-]?[(\[【]?"
+    r"(?:(?:시스템|서버)?점검(?:으로|시간)?[:：]?)?"
+)
+_BARE_DAY = re.compile(r"(?<![\d월./-])\d{1,2}일(?:\([월화수목금토일]\))?T?$")
+_DATE_HEADING = re.compile(
+    rf"^(?:유의사항|공지|안내|점검일|일시|접수중단일)?[:：]?{CALENDAR.pattern}[:：]?$"
+)
+_CLOSURE_WORD = re.compile(rf"{BREAK_LABEL}|{DENIAL}")
+_POSITIVE_TIME = re.compile(rf"{CLOCK_SPAN}(?:신청|접수|운영)가능")
+# Refuse malformed clock restrictions locally. A later eligibility or
+# refund paragraph on the same line does not qualify the preceding clock.
+_UNPARSED_CLOSURE = re.compile(
+    rf"(?:{CLOCK.pattern}|(?:오전|오후)?\d{{1,2}}(?=[~∼～–—-]))"
+    rf"(?:(?:부터|[~∼～–—-])(?:{CLOCK.pattern}|\d{{1,2}})?)?"
+    rf"(?:까지|이후|이전|동안)?[:：]?(?:{DENIAL}|{BREAK_LABEL})"
+)
+_BAN_LABEL = r"(?:접수|신청|운영|이용)(?:불가|중단|금지)"
+_BAN_LEAD = re.compile(rf"{_BAN_LABEL}(?:시간대|시간)?[:：]?")
+_BAN_PREFIX = re.compile(_BAN_LEAD.pattern + "$")
+_INCOMPLETE_BAN = re.compile(rf"{_BAN_LABEL}시간")
+_BAN_RANGES = re.compile(CLOCK_SERIES)
+_CLOSED_DAYS = re.compile(r"(?:휴무일|휴관일|(?:신청|접수)(?:불가|중단)일)[:：]?$")
+_WHOLE_DAY = re.compile(r"(?:하루)?종일(?=$|[),.;/·、|(:：])")
+_ALL_DAY = re.compile(rf"(?:종일|전일|하루종일)?{DENIAL}(?!시간)")
+_DATE_SUFFIX = re.compile(
+    rf"[(\[【](?P<calendar>{CALENDAR.pattern})(?:만|에만)?[)\]】]"
+)
+_UNSETTLED = re.compile(
+    rf"^[)\]】,.;:/·、|：–—-]*[(\[【]?(?:여부|예정|가능|{PENDING_CHANGE}|→|->|=>|변경전|변경후|취소|철회|해제)"
+)
+
+
+def _check_closure_tail(rest: str) -> None:
+    if _UNSETTLED.match(rest) or EXTRA_CLOCK.match(rest):
+        raise ValueError("unclear dated restriction")
+
+
+def _dated_line(line: str) -> tuple[str, list[DatedClosure]]:
+    if ALTERNATIVE_DATES.search(line):
+        raise ValueError("alternative closure dates")
+    closures = []
+    pieces = []
+    offset = 0
+    under_ban = False
+    for marker in CALENDAR.finditer(line):
+        if marker.start() < offset:
+            continue
+        prefix = line[offset : marker.start()]
+        # Leave the application's own bounds and unrelated fields intact.
+        if re.search(rf"{LABEL.pattern}[:：]?$", prefix):
+            continue
+        cursor = _CLOSURE_START.match(line, marker.end()).end()
+        clause = BREAK_CLAUSE.match(line, cursor)
+        ban = _BAN_PREFIX.search(prefix)
+        under_ban = bool(ban) or (
+            under_ban and re.fullmatch(RANGE_SEPARATOR, prefix) is not None
+        )
+        if ban:
+            prefix = prefix[: ban.start()]
+        if clause:
+            stop = clause.end()
+            # A repeated prohibition may omit the date after a separator.
+            while more := BREAK_CLAUSE.search(line, stop):
+                if not continues_break(stop, more) or any(
+                    more[name] for name in ("scope", "inner", "suffix")
+                ):
+                    break
+                stop = more.end()
+            hours = line[cursor:stop]
+        elif _INCOMPLETE_BAN.match(line, cursor):
+            raise ValueError("incomplete dated closure hours")
+        elif full := _ALL_DAY.match(line, cursor):
+            hours = None
+            stop = full.end()
+        elif under_ban and (full := _WHOLE_DAY.match(line, cursor)):
+            # The leading ban supplies the action in "운영 중단: <date> 종일".
+            hours = None
+            stop = full.end()
+        elif under_ban:
+            clocks = _BAN_RANGES.match(line, cursor)
+            if not clocks:
+                raise ValueError("missing dated closure hours")
+            hours = clocks[0] + "접수불가"
+            stop = clocks.end()
+        elif heading := _CLOSED_DAYS.search(prefix):
+            prefix = prefix[: heading.start()]
+            hours = None
+            stop = marker.end()
+        else:
+            tail = line[cursor:]
+            if _POSITIVE_TIME.match(tail):
+                raise ValueError("date-specific opening hours require confirmation")
+            # An incomplete or unrecognized dated exception must never
+            # fall through and become a recurring break.
+            next_date = CALENDAR.search(tail)
+            detail = tail[: next_date.start()] if next_date else tail
+            if _UNPARSED_CLOSURE.match(detail) or (
+                not LABEL.search(detail) and BREAK_CLAUSE.search(detail)
+            ):
+                raise ValueError("unparsed dated restriction")
+            continue
+        _check_closure_tail(line[stop:])
+        pieces.append(prefix)
+        closures.append(DatedClosure(marker[0], hours))
+        offset = stop
+    pieces.append(line[offset:])
+    remaining = "".join(pieces)
+
+    def suffix(match: re.Match[str]) -> str:
+        _check_closure_tail(remaining[match.end() :])
+        closures.append(DatedClosure(match["calendar"], match["ban"]))
+        return ""
+
+    if "(" in remaining or "[" in remaining or "【" in remaining:
+        remaining = _SUFFIXED_BREAK.sub(suffix, remaining)
+    return remaining, closures
+
+
+_SUFFIXED_BREAK = re.compile(rf"(?P<ban>{BREAK_CLAUSE.pattern}){_DATE_SUFFIX.pattern}")
+
+
+def _separate_closures(source: str) -> tuple[str, list[DatedClosure]]:
+    if not _CLOSURE_WORD.search(compact(source)):
+        return source, []
+    cleaned = []
+    closures = []
+    heading = None
+    unrelated = False
+    fields = (
+        part
+        for raw in source.splitlines()
+        for part in SCHEDULE_BOUNDARY.split(schedule_line(raw))
+    )
+    for line in fields:
+        if not line:
+            continue
+        if LABEL.search(line) or HOURS_LINE.match(line):
+            unrelated = False
+        elif OTHER_HOURS.match(line):
+            unrelated = True
+        elif re.search(r"(?:접수|신청)(?:불가|중단|금지)|휴무일|휴관일", line):
+            unrelated = False
+        if unrelated:
+            heading = None
+            cleaned.append(line)
+            continue
+        # A new date, independent field or recurring schedule ends the block.
+        if heading is not None:
+            cursor = _CLOSURE_START.match(line).end()
+            first = bool(cleaned and cleaned[-1].rstrip(":：") == heading)
+            if DAILY.match(line) or DAY_PREFIX.match(line) or CALENDAR.search(line):
+                heading = None
+            elif CLOCK.match(line, cursor) or (
+                first
+                and (BREAK_CLAUSE.match(line, cursor) or _ALL_DAY.match(line, cursor))
+            ):
+                if (
+                    not BREAK_CLAUSE.match(line, cursor)
+                    and not _ALL_DAY.match(line, cursor)
+                    and not _BAN_LEAD.match(heading)
+                ):
+                    raise ValueError("unlabelled clock in dated closure")
+                line = heading + "T" + line
+                if first:
+                    cleaned.pop()
+            else:
+                heading = None
+        if (
+            cleaned
+            and _BAN_PREFIX.fullmatch(cleaned[-1])
+            and CALENDAR.match(line)
+            and ("시간" in cleaned[-1] or cleaned[-1].endswith((":", "：")))
+        ):
+            line = cleaned.pop() + line
+        date_label = _BAN_LEAD.match(line)
+        if _DATE_HEADING.fullmatch(line[date_label.end() if date_label else 0 :]):
+            heading = line.rstrip(":：")
+            cleaned.append(line)
+            continue
+        if not _CLOSURE_WORD.search(line) and not _POSITIVE_TIME.search(line):
+            cleaned.append(line)
+            continue
+        if not CALENDAR.search(line):
+            if (
+                _INCOMPLETE_BAN.match(line)
+                and not BREAK_CLAUSE.match(line)
+                and not _BAN_PREFIX.fullmatch(line)
+            ):
+                raise ValueError("incomplete closure hours")
+            if any(
+                _BARE_DAY.search(line[: m.start()]) for m in BREAK_CLAUSE.finditer(line)
+            ):
+                raise ValueError("incomplete closure date")
+            cleaned.append(line)
+            continue
+        remaining, found = _dated_line(line)
+        if found and found[-1].hours:
+            # The first clock can share a line with the date. A following
+            # bare clock still belongs to that date and any leading ban label.
+            heading = (date_label[0] if date_label else "") + found[-1].dates
+        elif heading is not None:
+            heading = None
+        cleaned.append(remaining.strip(" ,;/·") if found else line)
+        closures.extend(found)
+    return ("\n".join(cleaned) if closures else source), closures
+
+
+def weekly_schedule(*sources: str) -> tuple[tuple[str, ...], Week, list[DatedClosure]]:
+    cleaned = []
+    closures = []
+    for source in sources:
+        text, found = _separate_closures(source)
+        cleaned.append(text)
+        closures.extend(found)
+    remaining, week = _weekly_hours(*cleaned)
+    return remaining, week, closures
+
+
+def _weekly_hours(*sources: str) -> tuple[tuple[str, ...], Week]:
     """Collect disjoint weekday clocks across the notice and its attachment."""
     if sum(len(DAY_ANY.findall(compact(source))) for source in sources) < 2:
         return sources, ()
@@ -688,7 +919,7 @@ def application_window(
     repeated: list[tuple[str, str]] = []
     try:
         if strict:
-            (text,), week = weekly_schedule(text)
+            (text,), week, _ = weekly_schedule(text)
         s = compact(text)
         for m in LABEL.finditer(s):
             before = s[max(0, m.start() - 20) : m.start()]

@@ -194,7 +194,7 @@ def check(
                 start
                 and end
                 and start.daily_close is None
-                and availability(body).allows(today, None) is True
+                and availability(body, window=(start, end)).allows(today, None) is True
                 and start.at.date() < today < end.at.date()
             ):
                 checks["open"] = True
