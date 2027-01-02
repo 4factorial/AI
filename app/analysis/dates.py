@@ -473,6 +473,7 @@ _BAN_PREFIX = re.compile(_BAN_LEAD.pattern + "$")
 _INCOMPLETE_BAN = re.compile(rf"{_BAN_LABEL}시간")
 _BAN_RANGES = re.compile(CLOCK_SERIES)
 _CLOSED_DAYS = re.compile(r"(?:휴무일|휴관일|(?:신청|접수)(?:불가|중단)일)[:：]?$")
+_WHOLE_DAY = re.compile(r"(?:하루)?종일(?=$|[),.;/·、|(:：])")
 _ALL_DAY = re.compile(rf"(?:종일|전일|하루종일)?{DENIAL}(?!시간)")
 _DATE_SUFFIX = re.compile(
     rf"[(\[【](?P<calendar>{CALENDAR.pattern})(?:만|에만)?[)\]】]"
@@ -519,17 +520,21 @@ def _dated_line(line: str) -> tuple[str, list[DatedClosure]]:
                     break
                 stop = more.end()
             hours = line[cursor:stop]
+        elif _INCOMPLETE_BAN.match(line, cursor):
+            raise ValueError("incomplete dated closure hours")
+        elif full := _ALL_DAY.match(line, cursor):
+            hours = None
+            stop = full.end()
+        elif under_ban and (full := _WHOLE_DAY.match(line, cursor)):
+            # The leading ban supplies the action in "운영 중단: <date> 종일".
+            hours = None
+            stop = full.end()
         elif under_ban:
             clocks = _BAN_RANGES.match(line, cursor)
             if not clocks:
                 raise ValueError("missing dated closure hours")
             hours = clocks[0] + "접수불가"
             stop = clocks.end()
-        elif _INCOMPLETE_BAN.match(line, cursor):
-            raise ValueError("incomplete dated closure hours")
-        elif full := _ALL_DAY.match(line, cursor):
-            hours = None
-            stop = full.end()
         elif heading := _CLOSED_DAYS.search(prefix):
             prefix = prefix[: heading.start()]
             hours = None

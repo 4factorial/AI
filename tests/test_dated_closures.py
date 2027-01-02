@@ -328,3 +328,30 @@ def test_continuation_with_inline_date_or_shared_ban(note):
 def test_unknown_followup_clock_is_not_ignored():
     with pytest.raises(Uncertain):
         listed(DAILY, SAT, time(15), "3월 4일\n10:00~11:00 접수 불가\n14:00~16:00")
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "운영 중단: 2028-03-04 종일 휴무",
+        "접수 불가: 2028-03-04 휴무",
+        "신청 중단: 3월 4일 하루 종일 신청 불가",
+        "운영 중단: 3월 4일 종일",
+        "접수 금지: 3월 4일 하루 종일",
+    ],
+)
+def test_prefixed_all_day_closure_does_not_require_clocks(note):
+    body = DAILY + "\n" + note
+    assert listed(body, THU, time(11))
+    assert not listed(body, SAT, time(11))
+    assert listed(body, NEXT_SAT, time(11))
+    assert not listed(DAILY, SAT, time(15), note)
+    assert status(Evidence.model_construct(body=body), THU, time(11)) == "open"
+
+
+@pytest.mark.parametrize(
+    "tail", ["종일 휴무, 미확정", "종일(예정)", "접수 불가 시간: 미정", "10:00~"]
+)
+def test_prefixed_ambiguous_closure_is_not_all_day(tail):
+    with pytest.raises(Uncertain):
+        listed(DAILY, SAT, time(10), "운영 중단: 2028-03-04 " + tail)
