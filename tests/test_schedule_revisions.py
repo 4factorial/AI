@@ -224,3 +224,44 @@ def test_named_break_revision_only_replaces_specified_days():
     assert updated.allows(SAT, time(12, 30)) is True
     assert updated.allows(SAT, time(13, 30)) is False
     assert updated.allows(SAT, time(15, 10)) is False
+
+
+@pytest.mark.parametrize(
+    "old", ["접수 불가 시간: 10:00~11:00", "10:00~11:00 접수 불가"]
+)
+@pytest.mark.parametrize(
+    "new", ["접수 불가 시간: 14:00~15:00", "14:00~15:00 접수 불가"]
+)
+def test_deadline_revision_moves_recurring_ban_only(old, new):
+    original = (
+        "신청기간: 2028-03-01~2028-03-12 매일 09:00~16:00\n점심시간 12:00~13:00\n" + old
+    )
+    change = "신청 마감: 2028-03-12 16:00\n" + new
+    assert not select(original, THU, time(10, 30))
+    assert select(original, THU, time(10, 30), [change]).ids == (71, 72)
+    assert not select(original, THU, time(12, 30), [change])
+    assert not select(original, THU, time(14, 30), [change])
+    assert select(original, THU, time(15), [change])
+
+
+@pytest.mark.parametrize(
+    "new", ["추가 접수 불가 시간: 14:00~15:00", "접수 불가 시간: 14:00~15:00 추가"]
+)
+def test_explicit_extra_recurring_ban_preserves_original(new):
+    rule = availability("접수 불가 시간: 10:00~11:00").revised(availability(new))
+    assert rule.allows(SAT, time(10, 30)) is False
+    assert rule.allows(SAT, time(14, 30)) is False
+    assert rule.allows(SAT, time(11)) is True
+
+
+def test_recurring_ban_change_keeps_other_weekdays_and_other_restrictions():
+    original = availability(
+        "접수 불가 시간: 10:00~11:00\n휴게시간 12:00~13:00\n2028-03-04 15:00~16:00 접수 불가"
+    )
+    updated = original.revised(availability("토요일 접수 불가 시간: 14:00~15:00"))
+    assert updated.allows(SAT, time(10, 30)) is True
+    assert updated.allows(SAT, time(12, 30)) is False
+    assert updated.allows(SAT, time(14, 30)) is False
+    assert updated.allows(SAT, time(15, 30)) is False
+    assert updated.allows(THU, time(10, 30)) is False
+    assert updated.allows(THU, time(14, 30)) is True

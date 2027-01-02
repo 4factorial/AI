@@ -12,6 +12,7 @@ from app.analysis.dates import (
     BREAK_LABEL,
     DAILY,
     DAY_GROUP,
+    DENIAL,
     EXTRA_CLOCK,
     HOURS_LINE,
     LABEL,
@@ -40,6 +41,9 @@ DATE_NOTE = re.compile(
     r"\d{1,2}(?:월|[./-])\d{1,2}(?:일|\.)?\([월화수목금토일](?:요일)?\)"
 )
 BREAK = re.compile(BREAK_LABEL)
+BAN = re.compile(DENIAL)
+ADDITION = re.compile(r"추가(?:로|된)?[:：]?$")
+
 PENDING_BREAK = re.compile(
     rf"^[)\]】]*[:：]?[(\[【]?(?:여부|예정|가능|{PENDING_CHANGE})"
 )
@@ -56,6 +60,7 @@ class Break:
     end: time | None
     span: tuple[date, date] | None = None
     label: str | None = None
+    added: bool = False
 
 
 def _revised_breaks(
@@ -63,12 +68,14 @@ def _revised_breaks(
 ) -> frozenset[Break]:
     if not changes:
         return original
-    # A date-specific replacement owns its exact span. Recurring bans
-    # have no span: they are additive unless the same named break changes.
-    replaced = {item.span for item in changes if item.span is not None}
+    # Date-specific corrections replace their span. A recurring correction
+    # replaces only matching days of the same rule, unless marked as added.
+    replaced = {
+        item.span for item in changes if item.span is not None and not item.added
+    }
     changed_days: dict[str, set[int]] = {}
     for item in changes:
-        if item.span is None and item.label:
+        if item.span is None and item.label and not item.added:
             changed_days.setdefault(item.label, set()).update(item.days)
 
     merged = set(changes)
@@ -164,9 +171,14 @@ def _breaks(line: str) -> tuple[str, set[Break]]:
             rest[extra.end() :]
         ):
             raise ValueError("incomplete break")
-        label = BREAK.search(clause[0])
+        # "접수 불가 시간: 10~11" and "10~11 접수 불가" name the same
+        # recurring restriction. A lunch break marked "제외" stays lunch.
+        label = BREAK.search(clause[0]) or BAN.search(clause[0])
         name = label[0].removesuffix("시간") if label else None
-        pauses.update(Break(days, a, b, label=name) for a, b in slots)
+        added = bool(
+            ADDITION.search(line, 0, clause.start()) or rest.startswith("추가")
+        )
+        pauses.update(Break(days, a, b, label=name, added=added) for a, b in slots)
         previous_days, previous_end = days, clause.end()
     remaining = BREAK_CLAUSE.sub("", line)
     if BREAK.search(remaining) or UNCLEAR_HOURS.search(remaining):
@@ -274,6 +286,7 @@ def availability(
                 if unrelated or not (
                     BREAK.match(line)
                     or BREAK_CLAUSE.match(line)
+                    or (line.startswith("추가") and BREAK_CLAUSE.search(line))
                     or explicit_day
                     or UNCLEAR_HOURS.search(line)
                 ):
