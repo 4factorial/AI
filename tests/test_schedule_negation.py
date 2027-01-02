@@ -182,3 +182,147 @@ def test_negative_of_permission_still_closes_applications(term):
     body = PERIOD + "\n2028-03-04 " + term
     assert not listed(body)
     assert listed(body, SUN)
+
+
+@pytest.mark.parametrize(
+    "hours",
+    [
+        "09:00~16:00 (휴무 아님)",
+        "09시~16시 [휴관일이 아닙니다]",
+        "매일 09:00~16:00 (휴관하지 않습니다)",
+        "접수시간: 09:00~16:00 (휴무 아님)",
+    ],
+)
+def test_annotated_range_preserves_daily_hours_and_deadline(hours):
+    body = f"신청기간: 2028-03-01~2028-03-12 {hours}"
+    assert not listed(body, hour=8)
+    assert listed(body, hour=9)
+    assert listed(body, hour=16)
+    assert not listed(body, hour=17)
+    hit = Evidence.model_construct(body=body)
+    assert deadline(hit, SAT).at.time() == time(16)
+    with pytest.raises(Uncertain):
+        status(hit, SAT, time(17))
+    notice = analyze_notice(NoticeText(title=TITLE, body=body, posted_date=POSTED))
+    assert notice.application_end_at.time() == time(16)
+
+
+@pytest.mark.parametrize("label", ["평일", "월~금", "월·화·수·목·금"])
+def test_weekday_annotation_keeps_both_day_and_clock(label):
+    body = "신청기간: 2028-03-01~2028-03-12\n" + label + " 09:00~16:00 (휴무 아님)"
+    thursday = date(2028, 3, 2)
+    assert listed(body, thursday, 11)
+    assert not listed(body, thursday, 17)
+    assert not listed(body, SAT, 11)
+
+
+def test_annotation_on_second_weekly_row_preserves_both_rows():
+    body = "신청기간: 2028-03-01~2028-03-12\n평일 09:00~16:00 / 주말 10:00~14:00 (휴무 아님)"
+    assert listed(body, date(2028, 3, 2), 15)
+    assert listed(body, SAT, 11).end.at.time() == time(14)
+    assert not listed(body, SAT, 15)
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "휴무는 아니지만 (10:00~12:00 접수 불가)",
+        "휴무가 아닙니다. 단, [10:00~12:00 접수 중단]",
+        "휴관은 아니나 【10시~12시 신청 금지】",
+        "휴무가 아님. 다만 (10:00~12:00 접수 불가)",
+    ],
+)
+def test_delimited_exception_never_repeats_daily(detail):
+    note = "2028-03-04 " + detail
+    body = PERIOD + "\n" + note
+    assert listed(body, SAT, 9)
+    assert not listed(body, SAT, 10)
+    assert listed(body, SAT, 12)
+    assert listed(body, SUN, 11)
+    assert listed(PERIOD, SUN, 11, attachment=note)
+    assert status(Evidence.model_construct(body=body), SUN, time(11)) == "open"
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "변경 가능",
+        "변동 예정",
+        "조정 가능",
+        "연장 검토",
+        "변경될 수 있음",
+        "추후 확정",
+        "단, 변경 가능",
+    ],
+)
+def test_change_warning_blocks_negated_closure_in_every_source(suffix):
+    note = f"유의사항: 2028-03-04 휴무 아님({suffix})"
+    assert availability(PERIOD, note).unknown
+    with pytest.raises(Uncertain):
+        listed(PERIOD, attachment=note)
+    with pytest.raises(Uncertain):
+        listed(PERIOD + "\n" + note)
+    with pytest.raises(Uncertain):
+        status(Evidence.model_construct(body=PERIOD + "\n" + note), SAT, time(11))
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "신청은 받지 않습니다",
+        "접수는 하지 않습니다",
+        "당일 접수 금지",
+        "신청이 불가능합니다",
+        "접수를 중단합니다",
+    ],
+)
+def test_negated_closure_keeps_separate_application_refusal(phrase):
+    note = "2028-03-04 휴무가 아니지만 " + phrase
+    assert not listed(PERIOD, attachment=note)
+    assert listed(PERIOD, SUN, attachment=note)
+    assert not listed(PERIOD + "\n" + note)
+    with pytest.raises(Uncertain):
+        status(Evidence.model_construct(body=PERIOD + "\n" + note), SAT, time(11))
+
+
+def test_refusal_scope_is_not_inverted_when_only_weekday_is_given():
+    phrase = "휴무가 아니지만 신청은 받지 않습니다"
+    assert not listed(PERIOD + "\n" + phrase)
+    assert not listed(PERIOD + "\n토요일 " + phrase)
+    assert listed(PERIOD + "\n토요일 " + phrase, SUN)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "휴무가 아니므로",
+        "휴무가 아니어서",
+        "휴무일이 아니기에",
+        "휴관하지 않으므로",
+        "휴관하지 않아서",
+        "휴무가 아니기 때문에",
+        "휴무가 아니고",
+    ],
+)
+def test_negated_reason_does_not_close_a_normal_day(reason):
+    note = "2028-03-04 " + reason + " 정상 운영합니다"
+    assert listed(PERIOD + "\n" + note)
+    assert listed(PERIOD, attachment=note)
+    assert not listed(PERIOD, hour=17, attachment=note)
+
+
+def test_nested_exception_retains_followup_clocks_and_next_date():
+    body = (
+        PERIOD
+        + "\n3월 4일 휴무는 아니지만 (10:00~12:00 접수 불가)\n14:00~15:00 신청 금지\n3월 5일 휴무 아님"
+    )
+    assert not listed(body, SAT, 11)
+    assert not listed(body, SAT, 14)
+    assert listed(body, SUN, 11)
+    assert listed(body, SUN, 14)
+
+
+def test_next_negated_predicate_is_independent():
+    body = PERIOD + "\n3월 4일 휴무가 아니며 신청 금지도 아닙니다. 3월 5일 휴무"
+    assert listed(body, SAT)
+    assert not listed(body, SUN)
