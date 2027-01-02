@@ -367,3 +367,44 @@ def test_date_range_carries_weekday_scope_into_next_ban(scope):
     assert not listed(body, SAT, 14)
     assert listed(body, SAT, 13)
     assert listed(body, date(2028, 3, 7), 14)
+
+
+@pytest.mark.parametrize(
+    "label", ["접수 불가", "신청 금지", "접수 중단", "이용 불가능", "운영 중단"]
+)
+@pytest.mark.parametrize("qualifier", ["시간", "시간대", "시간대(토요일)"])
+@pytest.mark.parametrize("prefix", ["", "토요일 ", "2028-03-04 "])
+def test_restriction_heading_reads_polarity_after_the_clocks(label, qualifier, prefix):
+    clause = f"{prefix}{label} {qualifier}: 10:00~14:00"
+    denied = clause + " 아님"
+    assert listed(PERIOD + "\n" + denied).ids == (54,)
+    assert listed(PERIOD, attachment=denied).ids == (54,)
+    assert listed(PERIOD + "\n" + clause) is None
+    assert listed(PERIOD + "\n" + clause + "이 아닌 것은 아닙니다") is None
+    with pytest.raises(Uncertain):
+        listed(PERIOD + "\n" + clause + "이 아닐 수 있음")
+
+
+def test_denied_series_preserves_daily_bounds_and_unrelated_lunch():
+    body = (
+        PERIOD
+        + " / 접수 불가 시간대: 10:00~11:00, 13:00~14:00 아님\n점심시간 12:00~13:00"
+    )
+    assert listed(body, hour=10)
+    assert not listed(body, hour=12)
+    assert listed(body, hour=13)
+    assert not listed(body, hour=17)
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "토요일 추가 접수 불가 시간대: 10:00~14:00 아님",
+        "접수 불가 시간대: (10:00~14:00) 아님",
+        "접수 불가 시간대: 10:00~14:00 (아님)",
+        "접수 불가 시간대: 10:00~14:00(토요일) 아님",
+    ],
+)
+def test_negated_heading_does_not_leave_a_weekday_filter(clause):
+    for day in (SAT, date(2028, 3, 2)):
+        assert listed(PERIOD + "\n" + clause, day).ids == (54,)
