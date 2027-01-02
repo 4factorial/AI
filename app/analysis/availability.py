@@ -16,10 +16,12 @@ from app.analysis.dates import (
     LABEL,
     OTHER_FIELD,
     OTHER_HOURS,
+    PENDING_CHANGE,
     UNCLEAR_HOURS,
     Week,
     clock_range,
     clock_ranges,
+    continues_break,
     schedule_line,
     weekday_clock,
     weekdays,
@@ -36,6 +38,12 @@ DATE_NOTE = re.compile(
     r"\d{1,2}(?:월|[./-])\d{1,2}(?:일|\.)?\([월화수목금토일](?:요일)?\)"
 )
 BREAK = re.compile(BREAK_LABEL)
+PENDING_BREAK = re.compile(
+    rf"^[)\]】]*[:：]?[(\[【]?(?:여부|예정|가능|{PENDING_CHANGE})"
+)
+SUSPENSION = re.compile(
+    r"(?:모집|신청|접수)(?:기간|일정|마감)?(?:이|가|을|를|은|는)?(?:잠정)?중단"
+)
 UNSUPPORTED = re.compile(r"공휴일|법정휴일|요일별|격주")
 FIELD_BOUNDARY = re.compile(
     rf"[,/·;|–—-](?=(?:{OTHER_FIELD}|신청|접수)(?:시간|일정|일시|기간|장소|방법)[:：]?)"
@@ -96,14 +104,16 @@ class Availability:
 def _breaks(line: str) -> tuple[str, set[Break]]:
     """Separate admission weekdays from day qualifiers on individual breaks."""
     pauses = set()
-    previous_end = 0
+    previous_end = None
     previous_days = ALL_DAYS
     for clause in BREAK_CLAUSE.finditer(line):
         scopes = [clause[k] for k in ("scope", "inner", "suffix") if clause[k]]
         # A continued list may repeat the ban but give the weekday only once.
-        between = line[previous_end : clause.start()]
-        continued = re.fullmatch(r"[,/·、;]|및|그리고", between)
-        days = previous_days if not scopes and continued else ALL_DAYS
+        days = (
+            previous_days
+            if not scopes and continues_break(previous_end, clause)
+            else ALL_DAYS
+        )
         for scope in scopes:
             if match := DAY_ANY.match(scope):
                 days &= weekdays(match[0])
@@ -113,7 +123,7 @@ def _breaks(line: str) -> tuple[str, set[Break]]:
             raise ValueError("ambiguous break")
         # An unparsed following range is not proof that later hours are open.
         rest = line[clause.end() :]
-        if re.match(r"여부|예정|가능", rest):
+        if PENDING_BREAK.match(rest):
             raise ValueError("uncertain exclusion")
         if (extra := EXTRA_CLOCK.match(rest)) and not BREAK_CLAUSE.match(
             rest[extra.end() :]
@@ -127,7 +137,20 @@ def _breaks(line: str) -> tuple[str, set[Break]]:
     return remaining, pauses
 
 
+def _suspended(source: str) -> bool:
+    """A time on the preceding line cannot qualify a separate suspension."""
+    if not re.search(r"중\s*단", source):
+        return False
+    # Join after removing timed pauses so a wrapped "접수" + "중단" survives.
+    remaining = "".join(
+        BREAK_CLAUSE.sub("", schedule_line(line)) for line in source.splitlines()
+    )
+    return bool(SUSPENSION.search(remaining))
+
+
 def availability(*sources: str) -> Availability:
+    if any(_suspended(source) for source in sources):
+        return Availability(unknown=True)
     try:
         sources, week = weekly_schedule(*sources)
     except ValueError:

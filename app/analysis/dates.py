@@ -412,11 +412,26 @@ WEEKLY_CLOCK = re.compile(
 )
 
 
+def continues_break(previous_end: int | None, clause: re.Match[str]) -> bool:
+    """A compacted line can have adjacent exclusions without a delimiter."""
+    if previous_end is None:
+        return False
+    gap = clause.string[previous_end : clause.start()].lstrip(")]】").rstrip("([【")
+    return not gap or re.fullmatch(RANGE_SEPARATOR, gap) is not None
+
+
 def _scope_breaks(text: str, days: str) -> str:
     """A break inherits its preceding weekday row unless explicitly scoped."""
 
+    previous_end = None
+
     def scope_break(clause: re.Match[str]) -> str:
-        if any(clause[name] for name in ("scope", "inner", "suffix")):
+        nonlocal previous_end
+        # Let availability inherit the preceding exclusion's actual days
+        # (including inner/suffix qualifiers) before applying any row default.
+        continued = continues_break(previous_end, clause)
+        previous_end = clause.end()
+        if continued or any(clause[name] for name in ("scope", "inner", "suffix")):
             return clause[0]
         return days + clause[0]
 

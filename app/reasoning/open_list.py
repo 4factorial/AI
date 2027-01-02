@@ -7,9 +7,8 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from itertools import groupby
 
-from app.analysis.availability import Availability, availability
+from app.analysis.availability import SUSPENSION, Availability, availability
 from app.analysis.dates import (
-    BREAK_CLAUSE,
     CLOCK_SERIES,
     EMPTY,
     HOURS_LABEL,
@@ -53,7 +52,7 @@ STOP = re.compile(
     r"(?:모집|접수)(?:을|를)?(?:취소합니다|철회합니다|조기마감되었습니다)"
 )
 PENDING = re.compile(
-    r"(?:모집|신청|접수)(?:기간|일정|마감)?(?:이|가|을|를)?(?:잠정)?(?:연기|중단|취소|추후공지)"
+    r"(?:모집|신청|접수)(?:기간|일정|마감)?(?:이|가|을|를)?(?:잠정)?(?:연기|취소|추후공지)"
 )
 BENEFIT = re.compile(
     r"선착순\d+명(?:에게)?(?:음료|커피|모바일)?(?:쿠폰|기프티콘|경품)(?:증정|제공|지급)"
@@ -157,8 +156,8 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
     cancelled = bool(CANCEL.search(heading) or any(STOP.search(x) for x in sources))
     # A timed pause does not cancel the rest of the application window.
     hours = availability(text, attachment)
-    pending_change = any(
-        PENDING.search(BREAK_CLAUSE.sub("", x) if hours.breaks else x) for x in sources
+    pending_change = SUSPENSION.search(heading) or any(
+        PENDING.search(x) for x in sources
     )
     limited = any(
         LIMIT.search(without_event_updates(BENEFIT.sub("", x))) for x in sources
