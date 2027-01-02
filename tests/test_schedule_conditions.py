@@ -163,3 +163,110 @@ def test_weekday_row_specific_break_and_weekend_hours():
     assert listed(body, THU, time(17, 30))
     assert listed(body, SAT, time(12, 30))
     assert listed(body, SAT, time(14, 1)) is None
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "주말 10:00~14:00 접수 불가",
+        "주말 10:00~14:00 (신청은 불가능)",
+        "주말 10:00~14:00 미운영",
+        "주말 10:00~14:00 접수 중단",
+        "주말 접수 금지 시간: 10:00~14:00",
+        "주말 10:00~14:00 접수하지 않습니다",
+    ],
+)
+@pytest.mark.parametrize("sep", ["\n", " / "])
+def test_negative_weekday_never_supplies_a_deadline(row, sep):
+    body = PERIOD + "\n평일 09:00~18:00" + sep + row
+    assert listed(body, SAT, time(11)) is None
+    assert listed(body, THU, time(11)).ids == (71,)
+    hit = Evidence.model_construct(body=body)
+    assert not deadline(hit, THU).timed
+    with pytest.raises(Uncertain):
+        status(hit, SAT, time(11))
+
+
+@pytest.mark.parametrize("attached", [True, False])
+@pytest.mark.parametrize(
+    "rule", ["주말 11:00~12:00 접수 불가", "주말 신청 중단: 11시~12시"]
+)
+def test_prohibition_within_a_positive_window(rule, attached):
+    body = DAILY if attached else DAILY + "\n" + rule
+    extra = rule if attached else None
+    assert listed(body, SAT, time(10, 59), extra)
+    assert not listed(body, SAT, time(11), extra)
+    assert listed(body, SAT, time(12), extra)
+    assert listed(body, THU, time(11), extra)
+    with pytest.raises(Uncertain):
+        listed(body, SAT, None, extra)
+
+
+@pytest.mark.parametrize(
+    "ranges",
+    [
+        "12:00~13:00 14:00~15:00",
+        "12시~13시 14시~15시",
+        "12:00~13:00\t오후 2시~오후 3시",
+        "10:00~10:30 12:00~13:00 14:00~15:00",
+    ],
+)
+def test_adjacent_breaks_preserve_reopening_and_deadline(ranges):
+    body = DAILY + "\n점심시간 " + ranges + " 제외"
+    hit = Evidence.model_construct(body=body)
+    for at in (time(12), time(14, 30)):
+        assert listed(body, THU, at) is None
+        with pytest.raises(Uncertain):
+            status(hit, THU, at)
+    for at in (time(13), time(15)):
+        assert listed(body, THU, at).end.at.time() == time(16)
+        assert status(hit, THU, at) == "open"
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        " 14:00",
+        " 14:00~",
+        " 14:00~25:00",
+        " + 14:00~15:00",
+        " 12:30~15:00",
+        "\n14:00~15:00",
+        " 또는 14:00~15:00",
+    ],
+)
+def test_unresolved_additional_clock_withholds_notice(suffix):
+    body = DAILY + "\n휴게시간 12:00~13:00" + suffix
+    assert availability(body).unknown
+    with pytest.raises(Uncertain):
+        listed(body, THU, time(14, 30))
+
+
+@pytest.mark.parametrize(
+    "note", ["(점검으로 신청 불가)", "접수 제한", "접수 중단 예정"]
+)
+def test_uncertain_negative_row_is_not_an_opening(note):
+    body = PERIOD + "\n평일 09:00~18:00\n주말 10:00~14:00 " + note
+    with pytest.raises(Uncertain):
+        listed(body, SAT, time(11))
+
+
+def test_timed_pause_cannot_hide_a_separate_suspension():
+    body = DAILY + "\n평일 12:00~13:00 접수 중단"
+    assert listed(body, THU, time(10))
+    with pytest.raises(Uncertain):
+        listed(body + "\n접수 잠정 중단", THU, time(10))
+
+
+def test_unrelated_appointment_does_not_close_applications():
+    assert listed(DAILY + "\n면접시간: 주말 10:00~12:00 접수 불가", SAT, time(11))
+
+
+@pytest.mark.parametrize("separator", [", ", " 및 ", " / "])
+def test_continued_exclusions_keep_their_weekday_until_overridden(separator):
+    body = DAILY + "\n평일 10:00~11:00 접수 불가" + separator + "14:00~15:00 접수 불가"
+    assert not listed(body, THU, time(14, 30))
+    assert listed(body, SAT, time(14, 30))
+    body += separator + "주말 15:00~15:30 접수 불가"
+    assert listed(body, THU, time(15, 10))
+    assert not listed(body, SAT, time(15, 10))
