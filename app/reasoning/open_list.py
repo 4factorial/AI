@@ -7,8 +7,9 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from itertools import groupby
 
-from app.analysis.availability import BREAK_SUSPENSION, Availability, availability
+from app.analysis.availability import Availability, availability
 from app.analysis.dates import (
+    BREAK_CLAUSE,
     CLOCK_SERIES,
     EMPTY,
     HOURS_LABEL,
@@ -157,8 +158,7 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
     # A timed pause does not cancel the rest of the application window.
     hours = availability(text, attachment)
     pending_change = any(
-        PENDING.search(BREAK_SUSPENSION.sub("", x) if hours.breaks else x)
-        for x in sources
+        PENDING.search(BREAK_CLAUSE.sub("", x) if hours.breaks else x) for x in sources
     )
     limited = any(
         LIMIT.search(without_event_updates(BENEFIT.sub("", x))) for x in sources
