@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 from datetime import date
 
+from app.analysis.restrictions import RestrictionKind
+
 # Do not match the minutes and hour on either side of a clock separator.
 _DAY = (
     r"(?:\d{4}(?:년|[./-]))?\d{1,2}(?:월|[./-])\d{1,2}(?!\d|:\d{2}(?!:))"
@@ -24,6 +26,8 @@ class ClosureRule:
     dates: str | None
     hours: str | None  # None denotes an explicit all-day closure.
     weekdays: frozenset[int] | None = None
+    kind: RestrictionKind = RestrictionKind.CLOSURE
+    added: bool = False
 
 
 def _resolve_day(token: str, start: date | None, end: date | None) -> date:

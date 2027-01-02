@@ -9,10 +9,8 @@ from app.analysis.closure_polarity import PENDING_CHANGE
 from app.analysis.dates import (
     ALL_DAYS,
     BREAK_CLAUSE,
-    BREAK_LABEL,
     DAILY,
     DAY_GROUP,
-    DENIAL,
     EXTRA_CLOCK,
     HOURS_LINE,
     LABEL,
@@ -30,6 +28,13 @@ from app.analysis.dates import (
     weekdays,
     weekly_schedule,
 )
+from app.analysis.restrictions import (
+    ADDITION,
+    ADDITION_AFTER,
+    BREAK,
+    RestrictionKind,
+    restriction_kind,
+)
 
 DAYS = re.compile(
     rf"(?P<days>{DAY_GROUP})(?:에는|은|는|에|을|를)?[:：]?"
@@ -40,9 +45,6 @@ DAYS = re.compile(
 DATE_NOTE = re.compile(
     r"\d{1,2}(?:월|[./-])\d{1,2}(?:일|\.)?\([월화수목금토일](?:요일)?\)"
 )
-BREAK = re.compile(BREAK_LABEL)
-BAN = re.compile(DENIAL)
-ADDITION = re.compile(r"추가(?:로|된)?[:：]?$")
 
 PENDING_BREAK = re.compile(
     rf"^[)\]】]*[:：]?[(\[【]?(?:여부|예정|가능|{PENDING_CHANGE})"
@@ -59,7 +61,7 @@ class Break:
     start: time
     end: time | None
     span: tuple[date, date] | None = None
-    label: str | None = None
+    kind: RestrictionKind = RestrictionKind.CLOSURE
     added: bool = False
 
 
@@ -68,26 +70,20 @@ def _revised_breaks(
 ) -> frozenset[Break]:
     if not changes:
         return original
-    # Date-specific corrections replace their span. A recurring correction
-    # replaces only matching days of the same rule, unless marked as added.
-    replaced = {
-        item.span for item in changes if item.span is not None and not item.added
-    }
-    changed_days: dict[str, set[int]] = {}
+    # Never treat every recurring restriction (span=None) as one item.
+    # An explicit addition contributes no days to the replacement set.
+    changed_days: dict[tuple[tuple[date, date] | None, RestrictionKind], set[int]] = {}
     for item in changes:
-        if item.span is None and item.label and not item.added:
-            changed_days.setdefault(item.label, set()).update(item.days)
+        if not item.added:
+            changed_days.setdefault((item.span, item.kind), set()).update(item.days)
 
     merged = set(changes)
     for item in original:
-        if item.span in replaced:
-            continue
-        if item.span is None and item.label and item.label in changed_days:
-            days = item.days - changed_days[item.label]
-            if days:
-                merged.add(replace(item, days=days))
-        else:
+        replaced = changed_days.get((item.span, item.kind))
+        if not replaced:
             merged.add(item)
+        elif remaining := item.days - replaced:
+            merged.add(replace(item, days=remaining))
     return frozenset(merged)
 
 
@@ -173,22 +169,19 @@ def _breaks(line: str) -> tuple[str, set[Break]]:
             rest[extra.end() :]
         ):
             raise ValueError("incomplete break")
-        # "접수 불가 시간: 10~11" and "10~11 접수 불가" name the same
-        # recurring restriction. A lunch break marked "제외" stays lunch.
-        label = BREAK.search(clause[0]) or BAN.search(clause[0])
-        name = label[0].removesuffix("시간") if label else None
+        kind = restriction_kind(clause[0])
         # An addition marker qualifies the connected group on either side.
         # Finish that group before a separate field or different restriction.
-        if group and (not continued or group[-1].label != name):
+        if group and (not continued or group[-1].kind != kind):
             pauses.update(group)
             group = []
         added = bool(group and group[0].added) or bool(
-            ADDITION.search(line, 0, clause.start())
+            clause["addition"] or ADDITION.search(line, 0, clause.start())
         )
-        if rest.startswith("추가"):
+        if ADDITION_AFTER.match(rest):
             group = [replace(item, added=True) for item in group]
             added = True
-        group.extend(Break(days, a, b, label=name, added=added) for a, b in slots)
+        group.extend(Break(days, a, b, kind=kind, added=added) for a, b in slots)
         previous_days, previous_end = days, clause.end()
     pauses.update(group)
     remaining = BREAK_CLAUSE.sub("", line)
@@ -224,7 +217,7 @@ def _closure_breaks(
             else [None]
         )
         if closure.hours is None:
-            parts = {Break(ALL_DAYS, time.min, None)}
+            parts = {Break(ALL_DAYS, time.min, None, kind=closure.kind)}
         else:
             remaining, parts = _breaks(closure.hours)
             if remaining.strip(",/·、;") or not parts:
@@ -240,7 +233,11 @@ def _closure_breaks(
                     span and span[0] == span[1] and span[0].weekday() not in days
                 ):
                     raise ValueError("inconsistent day qualifier")
-                pauses.add(replace(part, days=days, span=span))
+                pauses.add(
+                    replace(
+                        part, days=days, span=span, added=closure.added or part.added
+                    )
+                )
     return pauses
 
 
