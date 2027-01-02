@@ -347,3 +347,138 @@ def test_adjacent_bans_with_distinct_clocks_remain_closed():
     assert rule.allows(THU, time(10)) is False
     assert rule.allows(THU, time(12)) is True
     assert rule.allows(THU, time(14)) is False
+
+
+# The original failure requires a date, an inline weekday marker and
+# independently labelled intervals. Verify the list result in both sources.
+ADD_MARKERS = ["추가", "추가로", "(추가)", "[추가]", "추가:"]
+CONNECTORS = [", ", " / ", " 및 ", " · ", "; "]
+BAN_PAIRS = [
+    ("접수 불가", "신청 불가", "접수 금지"),
+    ("접수 중단", "신청 중단", "접수 중단"),
+]
+
+
+@pytest.mark.parametrize("attachment", [False, True])
+@pytest.mark.parametrize("terms", BAN_PAIRS)
+@pytest.mark.parametrize("separator", CONNECTORS)
+@pytest.mark.parametrize("marker", ADD_MARKERS)
+def test_dated_additions_keep_original_in_answer(attachment, terms, separator, marker):
+    original, first, second = terms
+    old = f"{SAT} 10:00~11:00 {original}"
+    new = f"{SAT} 토요일 {marker} 14:00~15:00 {first}{separator}15:30~16:00 {second}"
+    for hour in (10, 14, 15):
+        assert select(old, new, hour, SAT, attachment=attachment) is None
+    assert select(old, new, 11, SAT, attachment=attachment).ids == (51, 52)
+    assert select(old, new, 15, SAT + timedelta(days=7), attachment=attachment)
+
+
+def _updates(dates, weekday, times):
+    for word in ADD_MARKERS:
+        yield f"{word} {dates} {weekday} {times}", True
+        yield f"{dates} {word} {weekday} {times}", True
+        yield f"{dates} {weekday} {word} {times}", True
+    for suffix in ("추가", "(추가)", "[추가]", "추가함", "추가합니다"):
+        yield f"{dates} {weekday} {times} {suffix}", True
+    for word in ("", "변경", "교체"):
+        yield f"{dates} {weekday} {word} {times}", False
+
+
+@pytest.mark.parametrize("dates", ["2028-03-04", "2028-03-01~2028-03-06"])
+@pytest.mark.parametrize("weekday", ["토요일", "주말", "토·일"])
+@pytest.mark.parametrize("terms", BAN_PAIRS)
+def test_group_update_matrix(dates, weekday, terms):
+    original, first, second = terms
+    window = application_window(PERIOD, THU, strict=True)
+    old = availability(f"{dates} 10:00~11:00 {original}", window=window)
+    checked = 0
+    for separator, count in product(CONNECTORS, (2, 3)):
+        slots = [
+            f"14:00~15:00 {first}",
+            f"15:30~16:00 {second}",
+            f"16:15~16:30 {first}",
+        ]
+        for change, added in _updates(dates, weekday, separator.join(slots[:count])):
+            delta = availability(change, inherit_start=True)
+            assert len(delta.deferred) == count, change
+            assert all(rule.added is added for rule in delta.deferred), change
+            revised = old.revised(delta, window=window)
+            assert revised.allows(SAT, time(10, 30)) is (not added), change
+            for at in (time(14), time(15, 30)):
+                assert revised.allows(SAT, at) is False, change
+            for at in (time(11), time(15), time(16), time(16, 30)):
+                assert revised.allows(SAT, at) is True, change
+            assert revised.allows(SAT, time(16, 15)) is (count == 2), change
+            # A weekday qualifier on a date range must not broaden it.
+            assert revised.allows(THU, time(14)) is True, change
+            assert revised.allows(SAT + timedelta(days=7), time(15, 30)) is True, change
+            sunday_closed = "~" in dates and weekday != "토요일"
+            assert revised.allows(SAT + timedelta(days=1), time(15, 30)) is (
+                not sunday_closed
+            ), change
+            checked += 1
+    assert checked == 230
+
+
+@pytest.mark.parametrize("dated", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_addition_stops_at_a_different_kind(dated, reverse):
+    prefix = f"{SAT} " if dated else ""
+    old = prefix + "10:00~11:00 신청 불가\n" + prefix + "점심시간 12:00~13:00"
+    pair = "14:00~15:00 신청 금지, 15:30~16:00 접수 불가"
+    lunch = "점심시간 11:30~12:00"
+    change = f"{lunch}, {pair} (추가)" if reverse else f"추가 {pair}, {lunch}"
+    new = prefix + "토요일 " + change
+    for h in (10, 11, 14, 15):
+        assert not select(old, new, h, SAT)
+    assert select(old, new, 12, SAT)
+
+
+@pytest.mark.parametrize("prefix", ["", "2028-03-01~2028-03-06 "])
+def test_weekday_switch_resets_addition(prefix):
+    old = prefix + "10:00~11:00 접수 금지"
+    new = prefix + "토요일 추가 14:00~15:00 신청 불가, 일요일 15:30~16:00 접수 금지"
+    assert not select(old, new, 10, SAT)
+    assert select(old, new, 15, SAT)
+    sunday = SAT + timedelta(days=1)
+    assert select(old, new, 10, sunday)
+    assert not select(old, new, 15, sunday)
+    if prefix:
+        assert select(old, new, 15, sunday + timedelta(days=7))
+
+
+@pytest.mark.parametrize("connector", ["토요일", "추가", "토요일 추가"])
+def test_repeated_qualifier_does_not_escape_the_date(connector):
+    old = f"{SAT} 10:00~11:00 접수 금지"
+    new = f"{SAT} 토요일 추가 14:00~15:00 신청 불가, {connector} 15:30~16:00 접수 금지"
+    assert not select(old, new, 10, SAT)
+    assert not select(old, new, 15, SAT)
+    assert select(old, new, 15, SAT + timedelta(days=7))
+
+
+def test_explicit_change_after_addition_starts_a_new_group():
+    change = f"{SAT} 토요일 추가 14:00~15:00 신청 불가, 변경 15:30~16:00 접수 금지"
+    rules = availability(change, inherit_start=True).deferred
+    assert [rule.added for rule in rules] == [True, False]
+    old = f"{SAT} 10:00~11:00 접수 금지"
+    assert select(old, change, 10, SAT)
+    assert not select(old, change, 14, SAT)
+    assert not select(old, change, 15, SAT)
+    assert select(old, change, 15, THU)
+
+
+@pytest.mark.parametrize("connector", [" / ", ", ", " 및 "])
+def test_disjoint_recurring_weekdays_after_single_dated_addition(connector):
+    old = f"{SAT} 10:00~11:00 접수 금지"
+    new = f"{SAT} 토요일 추가 14:00~15:00 신청 불가{connector}평일 12:00~13:00 점심시간"
+    assert not select(old, new, 10, SAT)
+    assert not select(old, new, 14, SAT)
+    assert select(old, new, 12, SAT)
+    assert not select(old, new, 12, THU)
+    assert select(old, new, 14, THU)
+
+
+def test_pending_last_slot_never_confirms_a_group():
+    new = f"{SAT} 토요일 추가 14:00~15:00 신청 불가, 15:30~16:00 접수 금지 (변경 예정)"
+    with pytest.raises(Uncertain):
+        select(f"{SAT} 10:00~11:00 접수 금지", new, 11, SAT)
