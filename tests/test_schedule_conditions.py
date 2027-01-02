@@ -270,3 +270,81 @@ def test_continued_exclusions_keep_their_weekday_until_overridden(separator):
     body += separator + "주말 15:00~15:30 접수 불가"
     assert listed(body, THU, time(15, 10))
     assert not listed(body, SAT, time(15, 10))
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n", "\n\n"])
+@pytest.mark.parametrize("notice", ["접수 중단", "신청 잠정 중단", "접수\n중단"])
+def test_full_suspension_survives_previous_clock(separator, notice):
+    details = separator.join(
+        ["점심시간 12:00~13:00 제외", "접수시간: 09:00~16:00", notice]
+    )
+    body = DAILY + separator + details
+    with pytest.raises(Uncertain):
+        listed(body, THU, time(14))
+    with pytest.raises(Uncertain):
+        listed(DAILY, THU, time(14), details)
+    with pytest.raises(Uncertain):
+        status(Evidence.model_construct(body=body), THU, time(14))
+
+
+@pytest.mark.parametrize(
+    "pause", ["주말 11:00~14:00 접수 불가", "평일 12:00~13:00 접수 중단"]
+)
+def test_bounded_pause_does_not_consume_another_line(pause):
+    body = DAILY + "\n" + pause
+    assert listed(body, THU, time(10))
+    with pytest.raises(Uncertain):
+        listed(body + "\n접수 중단", THU, time(10))
+    with pytest.raises(Uncertain):
+        listed(body, THU, time(10), "접수 중단")
+
+
+@pytest.mark.parametrize("separator", [", ", " 및 ", " / ", " 그리고 ", " ", "\t"])
+def test_weekend_exclusions_override_weekday_row_default(separator):
+    rules = (
+        "평일 09:00~18:00 / 주말 10:00~11:00 접수 불가"
+        + separator
+        + "14:00~15:00 접수 불가"
+    )
+    body = PERIOD + "\n" + rules
+    assert listed(body, THU, time(14, 30)).ids == (71,)
+    assert listed(PERIOD, THU, time(14, 30), rules)
+    assert status(Evidence.model_construct(body=body), THU, time(14, 30)) == "open"
+    assert listed(body, THU, time(18, 1)) is None
+
+
+@pytest.mark.parametrize("sep", [" ", ", ", " 및 "])
+@pytest.mark.parametrize("ban", ["접수 불가", "(신청 불가)"])
+def test_repeated_ban_resets_on_explicit_day(sep, ban):
+    row = sep.join(
+        [
+            f"주말 10:00~11:00 {ban}",
+            f"12:00~13:00 {ban}",
+            f"14:00~15:00 {ban}",
+            f"목요일 15:00~15:30 {ban}",
+        ]
+    )
+    body = DAILY + "\n" + row
+    assert listed(body, THU, time(14, 30))
+    assert not listed(body, SAT, time(14, 30))
+    assert listed(body, SAT, time(15))
+    assert not listed(body, THU, time(15))
+
+
+@pytest.mark.parametrize(
+    "qualifier",
+    ["(예정)", "[미정]", "（변경 가능）", "(미확정)", "(변경 예정)", "【추후 공지】"],
+)
+def test_tentative_ban_withholds_notice(qualifier):
+    row = "주말 10:00~14:00 접수 불가" + qualifier
+    assert availability(DAILY, row).unknown
+    with pytest.raises(Uncertain):
+        listed(DAILY, SAT, time(11), row)
+    with pytest.raises(Uncertain):
+        listed(DAILY + "\n" + row, THU, time(14))
+
+
+def test_explanatory_parentheses_do_not_make_a_ban_tentative():
+    body = DAILY + "\n주말 10:00~14:00 접수 불가(서버 점검)"
+    assert listed(body, THU, time(11))
+    assert not listed(body, SAT, time(11))
