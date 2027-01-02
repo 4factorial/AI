@@ -4,7 +4,8 @@ import re
 from dataclasses import dataclass
 from datetime import date, time
 
-from app.analysis.closure_dates import DatedClosure, date_spans
+from app.analysis.closure_dates import ClosureRule, date_spans
+from app.analysis.closure_polarity import PENDING_CHANGE
 from app.analysis.dates import (
     ALL_DAYS,
     BREAK_CLAUSE,
@@ -16,7 +17,6 @@ from app.analysis.dates import (
     HOURS_LINE,
     LABEL,
     OTHER_HOURS,
-    PENDING_CHANGE,
     SCHEDULE_BOUNDARY,
     UNCLEAR_HOURS,
     Week,
@@ -74,7 +74,7 @@ class Availability:
     unknown: bool = False
     days_specified: bool = False
     weekly: Week = ()
-    deferred: tuple[DatedClosure, ...] = ()
+    deferred: tuple[ClosureRule, ...] = ()
 
     def revised(
         self,
@@ -86,7 +86,7 @@ class Availability:
         """Carry over only the constraints a partial revision does not replace."""
         # Only now do we know the original start and the revised deadline.
         try:
-            incoming = change.breaks | _dated_breaks(change.deferred, window)
+            incoming = change.breaks | _closure_breaks(change.deferred, window)
         except ValueError:
             return Availability(unknown=True)
         return Availability(
@@ -174,16 +174,20 @@ def _suspended(source: str) -> bool:
     return bool(SUSPENSION.search(remaining))
 
 
-def _dated_breaks(
-    closures: list[DatedClosure] | tuple[DatedClosure, ...], window: Window
+def _closure_breaks(
+    closures: list[ClosureRule] | tuple[ClosureRule, ...], window: Window
 ) -> set[Break]:
     start, end = window
     pauses = set()
     for closure in closures:
-        spans = date_spans(
-            closure.dates,
-            start.at.date() if start else None,
-            end.at.date() if end else None,
+        spans = (
+            date_spans(
+                closure.dates,
+                start.at.date() if start else None,
+                end.at.date() if end else None,
+            )
+            if closure.dates
+            else [None]
         )
         if closure.hours is None:
             parts = {Break(ALL_DAYS, time.min, None)}
@@ -193,9 +197,16 @@ def _dated_breaks(
                 raise ValueError("ambiguous dated break")
         for span in spans:
             for part in parts:
-                if span[0] == span[1] and span[0].weekday() not in part.days:
+                days = (
+                    part.days
+                    if closure.weekdays is None
+                    else part.days & closure.weekdays
+                )
+                if not days or (
+                    span and span[0] == span[1] and span[0].weekday() not in days
+                ):
                     raise ValueError("inconsistent day qualifier")
-                pauses.add(Break(part.days, part.start, part.end, span))
+                pauses.add(Break(days, part.start, part.end, span))
     return pauses
 
 
@@ -207,7 +218,7 @@ def availability(
         if any(_suspended(source) for source in sources):
             return Availability(unknown=True)
         deferred = tuple(closures) if inherit_start else ()
-        pauses = set() if deferred else _dated_breaks(closures, window)
+        pauses = set() if deferred else _closure_breaks(closures, window)
     except ValueError:
         return Availability(unknown=True)
     days = ALL_DAYS
