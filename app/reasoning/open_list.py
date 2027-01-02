@@ -95,7 +95,7 @@ def _schedule(
     if posted == date.min:
         return EMPTY, ""
     try:
-        (text, attachment), week = weekly_schedule(text, attachment)
+        (text, attachment), week, _ = weekly_schedule(text, attachment)
     except ValueError:
         return EMPTY, ""
     windows = []
@@ -155,7 +155,6 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         campus = True
     cancelled = bool(CANCEL.search(heading) or any(STOP.search(x) for x in sources))
     # A timed pause does not cancel the rest of the application window.
-    hours = availability(text, attachment)
     pending_change = SUSPENSION.search(heading) or any(
         PENDING.search(x) for x in sources
     )
@@ -163,6 +162,7 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         LIMIT.search(without_event_updates(BENEFIT.sub("", x))) for x in sources
     )
     (start, end), period = _schedule(text, attachment, row.title, posted)
+    hours = availability(text, attachment, window=(start, end))
     until_only = bool(
         not start
         and not revised

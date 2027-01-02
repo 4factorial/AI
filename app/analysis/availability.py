@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, time
 
+from app.analysis.closure_dates import DatedClosure, date_spans
 from app.analysis.dates import (
     ALL_DAYS,
     BREAK_CLAUSE,
@@ -19,6 +20,7 @@ from app.analysis.dates import (
     PENDING_CHANGE,
     UNCLEAR_HOURS,
     Week,
+    Window,
     clock_range,
     clock_ranges,
     continues_break,
@@ -54,7 +56,18 @@ FIELD_BOUNDARY = re.compile(
 class Break:
     days: frozenset[int]
     start: time
-    end: time
+    end: time | None
+    span: tuple[date, date] | None = None
+
+
+def _revised_breaks(
+    original: frozenset[Break], changes: frozenset[Break]
+) -> frozenset[Break]:
+    if not changes:
+        return original
+    # Adding a one-off closure must not erase daily breaks or unrelated dates.
+    replaced = {item.span for item in changes}
+    return changes | frozenset(item for item in original if item.span not in replaced)
 
 
 @dataclass(frozen=True)
@@ -71,7 +84,7 @@ class Availability:
         """Carry over only the constraints a partial revision does not replace."""
         return Availability(
             weekdays=change.weekdays if change.days_specified else self.weekdays,
-            breaks=change.breaks or self.breaks,
+            breaks=_revised_breaks(self.breaks, change.breaks),
             unknown=self.unknown or change.unknown,
             days_specified=self.days_specified or change.days_specified,
             weekly=change.weekly if replaces_clock or change.weekly else self.weekly,
@@ -82,6 +95,15 @@ class Availability:
             return None
         if day.weekday() not in self.weekdays:
             return False
+        relevant = [
+            pause
+            for pause in self.breaks
+            if day.weekday() in pause.days
+            and (pause.span is None or pause.span[0] <= day <= pause.span[1])
+        ]
+        # All-day closures are conclusive even without a query clock.
+        if any(pause.end is None for pause in relevant):
+            return False
         if self.weekly:
             slots = self.weekly[day.weekday()]
             if not slots:
@@ -90,13 +112,10 @@ class Availability:
                 return None
             if not any(begin <= at <= end for begin, end in slots):
                 return False
-        # A break only applies on its own weekdays, up to reopening time.
-        for pause in self.breaks:
-            if day.weekday() not in pause.days:
-                continue
+        for pause in relevant:
             if at is None:
                 return None
-            if pause.start <= at < pause.end:
+            if pause.end is not None and pause.start <= at < pause.end:
                 return False
         return True
 
@@ -148,16 +167,39 @@ def _suspended(source: str) -> bool:
     return bool(SUSPENSION.search(remaining))
 
 
-def availability(*sources: str) -> Availability:
-    if any(_suspended(source) for source in sources):
-        return Availability(unknown=True)
+def _dated_breaks(closures: list[DatedClosure], window: Window) -> set[Break]:
+    start, end = window
+    pauses = set()
+    for closure in closures:
+        spans = date_spans(
+            closure.dates,
+            start.at.date() if start else None,
+            end.at.date() if end else None,
+        )
+        if closure.hours is None:
+            parts = {Break(ALL_DAYS, time.min, None)}
+        else:
+            remaining, parts = _breaks(closure.hours)
+            if remaining.strip(",/·、;") or not parts:
+                raise ValueError("ambiguous dated break")
+        for span in spans:
+            for part in parts:
+                if span[0] == span[1] and span[0].weekday() not in part.days:
+                    raise ValueError("inconsistent day qualifier")
+                pauses.add(Break(part.days, part.start, part.end, span))
+    return pauses
+
+
+def availability(*sources: str, window: Window = (None, None)) -> Availability:
     try:
-        sources, week = weekly_schedule(*sources)
+        sources, week, closures = weekly_schedule(*sources)
+        if any(_suspended(source) for source in sources):
+            return Availability(unknown=True)
+        pauses = _dated_breaks(closures, window)
     except ValueError:
         return Availability(unknown=True)
     days = ALL_DAYS
     days_specified = bool(week)
-    pauses = set()
     for text in sources:
         active = False
         previous_break = False
