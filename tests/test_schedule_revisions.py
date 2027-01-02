@@ -173,3 +173,27 @@ def test_split_replacement_keeps_the_gap_on_the_first_day():
     assert select(WEEKLY, first, time(8), changes)
     assert not select(WEEKLY, first, time(12, 30), changes)
     assert select(WEEKLY, first, time(13), changes)
+
+
+@pytest.mark.parametrize("date_text", ["3월 4일", "3/4", "3.4.(토)", "2028-03-04"])
+def test_partial_revision_binds_closure_after_inheriting_start(date_text):
+    original = "신청기간: 2028-03-01~2028-03-12 매일 09:00~16:00\n점심시간 12:00~13:00"
+    change = "신청 마감: 2028-03-12\n유의사항: " + date_text + " 14:00~15:00 접수 불가"
+    assert select(original, SAT, time(11), [change]).ids == (71, 72)
+    assert select(original, THU, time(14), [change])
+    assert not select(original, SAT, time(12), [change])
+    assert not select(original, SAT, time(14), [change])
+    assert select(original, SAT, time(15), [change])
+
+
+def test_yearless_correction_uses_extended_not_original_deadline():
+    change = "신청 마감: 2028-03-09 16:00\n3월 8일 11:00~12:00 접수 불가"
+    day = date(2028, 3, 8)
+    assert not select(PERIOD, day, time(11), [change])
+    assert select(PERIOD, day, time(12), [change]).ids == (71, 72)
+
+
+def test_inherited_window_does_not_guess_ambiguous_year():
+    change = "신청 마감: 2029-03-05 16:00\n3월 4일 11:00~12:00 접수 불가"
+    with pytest.raises(Uncertain):
+        select(PERIOD, SAT, time(11), [change])

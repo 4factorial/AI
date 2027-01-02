@@ -214,3 +214,117 @@ def test_explicit_application_closure_after_interview():
 def test_incomplete_or_withdrawn_exception_requires_confirmation(detail):
     with pytest.raises(Uncertain):
         listed(DAILY + "\n2028-03-04 " + detail, SAT, time(11))
+
+
+@pytest.mark.parametrize("separator", [" / ", "; ", ", ", " | ", " · "])
+@pytest.mark.parametrize("field", ["상담시간", "면접일정"])
+def test_other_office_hours_on_application_line(separator, field):
+    body = DAILY + separator + field + ": 2028-03-04 10:00~14:00 운영 중단"
+    assert listed(body, SAT, time(11)).ids == (41,)
+    assert status(Evidence.model_construct(body=body), SAT, time(11)) == "open"
+    assert not listed(body, SAT, time(17))
+
+
+def test_application_restriction_after_other_field():
+    body = (
+        DAILY
+        + " / 상담시간: 2028-03-04 10:00~14:00 운영 중단 / 접수 불가 시간: 2028-03-02 10:00~12:00"
+    )
+    assert listed(body, SAT, time(11))
+    assert not listed(body, THU, time(11))
+
+
+@pytest.mark.parametrize(
+    "connector", [" 그리고 ", "와 ", " 및 ", " / ", "·", ", 그리고 "]
+)
+def test_dates_share_one_restriction(connector):
+    note = f"유의사항: 2028-03-02{connector}2028-03-04 10:00~14:00 접수 불가"
+    for day in (THU, SAT):
+        assert not listed(DAILY, day, time(11), note)
+        assert listed(DAILY, day, time(14), note)
+    assert listed(DAILY, NEXT_SAT, time(11), note)
+
+
+def test_slash_separates_full_dates_and_month_day():
+    note = "휴무일: 2028-03-04(토) / 2028-03-11(토)"
+    assert not listed(DAILY, NEXT_SAT, time(11), note)
+    assert not listed(DAILY, SAT, time(11), note)
+    assert listed(DAILY, THU, time(11), note)
+    assert not listed(DAILY, SAT, time(11), "3/4 10:00~14:00 신청 불가")
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "유의사항: 2028-03-04 휴무, 미확정",
+        "2028-03-04 10:00~14:00 접수 불가 / 변경 예정",
+        "휴무일: 2028-03-04; (미정)",
+        "유의사항: 3월 2일 또는 3월 4일 10:00~14:00 접수 불가",
+        "3월 4일 접수 불가 시간: 미정",
+        "3월 4일 접수 불가 시간: 10:00~",
+        "접수 불가 시간: 2028-03-04 10:00",
+        "접수 불가 시간: 2028-03-04 추후 공지",
+        "신청 금지 시간: 2028-03-04 14:00~10:00",
+    ],
+)
+def test_incomplete_or_uncertain_restrictions_are_not_definitive(note):
+    with pytest.raises(Uncertain):
+        listed(DAILY, SAT, time(11), note)
+    with pytest.raises(Uncertain):
+        status(Evidence.model_construct(body=DAILY + "\n" + note), SAT, time(11))
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["접수 불가 시간: ", "접수 불가 시간:\n", "신청 금지 시간: ", "접수 중단: "],
+)
+def test_restriction_label_before_date(label):
+    note = label + "2028-03-04 10:00~14:00"
+    assert not listed(DAILY, SAT, time(11), note)
+    assert listed(DAILY, THU, time(11), note)
+    assert listed(DAILY, SAT, time(14), note)
+    with pytest.raises(Uncertain):
+        status(Evidence.model_construct(body=DAILY + "\n" + note), SAT, time(11))
+
+
+@pytest.mark.parametrize("heading", ["2028-03-04", "점검일: 3월 4일", "일시: 3/4(토)"])
+def test_date_heading_covers_multiple_rows_until_next_rule(heading):
+    note = heading + "\n10:00~11:00 접수 불가\n14:00~16:00 접수 불가"
+    assert not listed(DAILY, SAT, time(10), note)
+    assert not listed(DAILY, SAT, time(15), note)
+    assert listed(DAILY, THU, time(15), note)
+    assert listed(DAILY, NEXT_SAT, time(15), note)
+    assert not listed(DAILY, THU, time(12), note + "\n매일 12:00~13:00 접수 불가")
+    assert not listed(
+        DAILY, THU, time(12), note + "\n2028-03-02\n12:00~13:00 접수 불가"
+    )
+    with pytest.raises(Uncertain):
+        listed(DAILY, THU, time(11), note + "\n접수 중단")
+
+
+@pytest.mark.parametrize("label", ["접수 불가 시간: ", "신청 금지 시간:\n"])
+def test_ban_header_covers_dates_after_clock_separator(label):
+    note = label + "3월 4일 10:00~14:00 / 3월 11일 11:00~15:00"
+    assert listed(DAILY, THU, time(11), note)
+    assert not listed(DAILY, SAT, time(10), note)
+    assert listed(DAILY, NEXT_SAT, time(10), note)
+    assert not listed(DAILY, NEXT_SAT, time(11), note)
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "3월 4일 10:00~11:00 접수 불가\n14:00~16:00 접수 불가",
+        "접수 불가 시간:\n2028-03-04\n10:00~11:00\n14:00~16:00",
+    ],
+)
+def test_continuation_with_inline_date_or_shared_ban(note):
+    assert listed(DAILY, THU, time(15), note)
+    assert not listed(DAILY, SAT, time(10), note)
+    assert not listed(DAILY, SAT, time(15), note)
+    assert listed(DAILY, NEXT_SAT, time(15), note)
+
+
+def test_unknown_followup_clock_is_not_ignored():
+    with pytest.raises(Uncertain):
+        listed(DAILY, SAT, time(15), "3월 4일\n10:00~11:00 접수 불가\n14:00~16:00")
