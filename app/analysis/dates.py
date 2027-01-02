@@ -375,6 +375,25 @@ SCHEDULE_BOUNDARY = re.compile(
 )
 
 
+def schedule_fields(raw: str) -> list[str]:
+    """Keep repeated ban labels in a connected list within the same field."""
+    line = schedule_line(raw)
+    start = 0
+    fields = []
+    for separator in SCHEDULE_BOUNDARY.finditer(line):
+        field = line[start : separator.start()]
+        if (
+            not OTHER_HOURS.match(field)
+            and BREAK_CLAUSE.match(line, separator.end())
+            and BREAK_CLAUSE.search(field)
+        ):
+            continue
+        fields.append(field)
+        start = separator.end()
+    fields.append(line[start:])
+    return fields
+
+
 def weekday_clock(line: str) -> str | None:
     if not DAY_PREFIX.match(line) or BREAK_FIELD.match(line):
         return None
@@ -744,11 +763,7 @@ def _separate_closures(source: str) -> tuple[str, list[ClosureRule]]:
     heading = None
     unrelated = False
     modified = False
-    fields = (
-        part
-        for raw in source.splitlines()
-        for part in SCHEDULE_BOUNDARY.split(schedule_line(raw))
-    )
+    fields = (part for raw in source.splitlines() for part in schedule_fields(raw))
     for line in fields:
         if not line:
             continue

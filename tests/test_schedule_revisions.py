@@ -265,3 +265,37 @@ def test_recurring_ban_change_keeps_other_weekdays_and_other_restrictions():
     assert updated.allows(SAT, time(15, 30)) is False
     assert updated.allows(THU, time(10, 30)) is False
     assert updated.allows(THU, time(14, 30)) is True
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "추가 접수 불가 시간: 14:00~15:00, 15:30~16:00 접수 불가",
+        "추가 14:00~15:00 접수 불가, 15:30~16:00 접수 불가",
+        "추가 접수 불가 시간: 14:00~15:00, (15:30~16:00 접수 불가)",
+        "추가 접수 불가 시간: 14:00~15:00, 접수 불가 시간: 15:30~16:00",
+        "14:00~15:00 접수 불가 및 15:30~16:00 접수 불가 추가",
+    ],
+)
+def test_connected_additions_do_not_replace_old_ban(extra):
+    old = (
+        "신청기간: 2028-03-01~2028-03-12 매일 09:00~16:00\n접수 불가 시간: 10:00~11:00"
+    )
+    change = "신청 마감: 2028-03-12 16:00\n" + extra
+    for at in (time(10, 30), time(14, 30), time(15, 45)):
+        assert not select(old, SAT, at, [change])
+    assert select(old, SAT, time(15, 10), [change]).ids == (71, 72)
+
+
+def test_add_marker_stops_before_independent_lunch_change():
+    old = availability("접수 불가 시간: 10:00~11:00\n점심시간 12:00~13:00")
+    updated = old.revised(
+        availability(
+            "추가 토요일 14:00~15:00 접수 불가, 15:30~16:00 접수 불가, 점심시간 11:00~12:00"
+        )
+    )
+    assert updated.allows(SAT, time(10, 30)) is False
+    assert updated.allows(SAT, time(11, 30)) is False
+    assert updated.allows(SAT, time(12, 30)) is True
+    assert updated.allows(SAT, time(15, 45)) is False
+    assert updated.allows(THU, time(15, 45)) is True

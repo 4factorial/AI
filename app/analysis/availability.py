@@ -17,7 +17,6 @@ from app.analysis.dates import (
     HOURS_LINE,
     LABEL,
     OTHER_HOURS,
-    SCHEDULE_BOUNDARY,
     UNCLEAR_HOURS,
     Week,
     Window,
@@ -25,6 +24,7 @@ from app.analysis.dates import (
     clock_range,
     clock_ranges,
     continues_break,
+    schedule_fields,
     schedule_line,
     weekday_clock,
     weekdays,
@@ -154,10 +154,12 @@ class Availability:
 def _breaks(line: str) -> tuple[str, set[Break]]:
     """Separate admission weekdays from day qualifiers on individual breaks."""
     pauses = set()
+    group: list[Break] = []
     previous_end = None
     previous_days = ALL_DAYS
     for clause in BREAK_CLAUSE.finditer(line):
-        fallback = previous_days if continues_break(previous_end, clause) else ALL_DAYS
+        continued = continues_break(previous_end, clause)
+        fallback = previous_days if continued else ALL_DAYS
         days = break_weekdays(clause, fallback)
         value = clause["before"] or clause["after"]
         slots, tail = clock_ranges(date.min, *clock_range(value, date.min))
@@ -175,11 +177,20 @@ def _breaks(line: str) -> tuple[str, set[Break]]:
         # recurring restriction. A lunch break marked "제외" stays lunch.
         label = BREAK.search(clause[0]) or BAN.search(clause[0])
         name = label[0].removesuffix("시간") if label else None
-        added = bool(
-            ADDITION.search(line, 0, clause.start()) or rest.startswith("추가")
+        # An addition marker qualifies the connected group on either side.
+        # Finish that group before a separate field or different restriction.
+        if group and (not continued or group[-1].label != name):
+            pauses.update(group)
+            group = []
+        added = bool(group and group[0].added) or bool(
+            ADDITION.search(line, 0, clause.start())
         )
-        pauses.update(Break(days, a, b, label=name, added=added) for a, b in slots)
+        if rest.startswith("추가"):
+            group = [replace(item, added=True) for item in group]
+            added = True
+        group.extend(Break(days, a, b, label=name, added=added) for a, b in slots)
         previous_days, previous_end = days, clause.end()
+    pauses.update(group)
     remaining = BREAK_CLAUSE.sub("", line)
     if BREAK.search(remaining) or UNCLEAR_HOURS.search(remaining):
         raise ValueError("unspecified break")
@@ -252,11 +263,7 @@ def availability(
         unrelated = False
         # Split only on labelled section boundaries. A comma followed by
         # another time range is still part of the current break.
-        lines = (
-            part
-            for raw in text.splitlines()
-            for part in SCHEDULE_BOUNDARY.split(schedule_line(raw))
-        )
+        lines = (part for raw in text.splitlines() for part in schedule_fields(raw))
         for line in lines:
             if not line:
                 continue
