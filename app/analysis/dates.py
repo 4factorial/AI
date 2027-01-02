@@ -298,17 +298,22 @@ DAY_GROUP = (
 WEEK = "월화수목금토일"
 ALL_DAYS = frozenset(range(7))
 BREAK_SCOPE = rf"(?:매일|{DAY_GROUP})(?:에만|만|한정|에는|은|는|에)?"
+# Match the same hours heading and optional weekday before reading the
+# clocks, whether extracting a break or checking what follows it.
+_TIME_HEADING = r"시간대?"
+_TIME_QUALIFIER = rf"[:：]?[(\[]?(?:(?P<inner>{BREAK_SCOPE})[)\]]?[:：]?)?"
+_TIME_SUFFIX = rf"(?:[(\[](?P<suffix>{BREAK_SCOPE})[)\]])?"
 # Treat local prohibitions as pauses. Match the complete clause before
 # extracting weekday sessions, including when the restriction comes last.
 BREAK_CLAUSE = re.compile(
     rf"(?:{HOURS_LABEL})?(?:(?P<scope>{BREAK_SCOPE})[:：]?"
     rf"(?P<addition>{ADDITION_MARKER})?)?(?:{HOURS_LABEL})?(?:"
-    rf"(?:{BREAK_LABEL}|{DENIAL}(?:시간대?)?)[:：]?[(\[]?(?:(?P<inner>{BREAK_SCOPE})[)\]]?[:：]?)?"
+    rf"(?:{BREAK_LABEL}|{DENIAL}(?:{_TIME_HEADING})?){_TIME_QUALIFIER}"
     rf"(?P<after>{CLOCK_SERIES})|"
     rf"(?P<before>{CLOCK_SERIES})(?:[:：]?{BREAK_LABEL}(?=접수|신청|제외|불가|중단|휴무|[)\],;/]|$)"
     rf"|[)\]]?(?:에는|은|는|에)?[:：/·,;]?[(\[]?{DENIAL}))"
     rf"(?:(?:접수|신청)?(?:제외|불가|중단|휴무))?"
-    rf"(?:[(\[](?P<suffix>{BREAK_SCOPE})[)\]])?"
+    rf"{_TIME_SUFFIX}"
 )
 EXTRA_CLOCK = re.compile(
     r"^(?:[^\w\s]|및|그리고|또는|혹은|T)*(?=오전|오후|\d{1,2}[:시])"
@@ -547,7 +552,7 @@ _UNPARSED_CLOSURE = re.compile(
     rf"(?:까지|이후|이전|동안)?[:：]?(?:{DENIAL}|{BREAK_LABEL})"
 )
 _BAN_LABEL = rf"(?:접수|신청|운영|이용){PARTICLE}(?:불가(?:능)?|중단|금지)"
-_BAN_LEAD = re.compile(rf"{_BAN_LABEL}(?:시간대|시간)?[:：]?")
+_BAN_LEAD = re.compile(rf"{_BAN_LABEL}(?:{_TIME_HEADING})?[:：]?")
 _BAN_PREFIX = re.compile(_BAN_LEAD.pattern + "$")
 _INCOMPLETE_BAN = re.compile(rf"{_BAN_LABEL}시간")
 _BAN_RANGES = re.compile(CLOCK_SERIES)
@@ -682,13 +687,13 @@ _SUFFIXED_BREAK = re.compile(rf"(?P<ban>{BREAK_CLAUSE.pattern}){_DATE_SUFFIX.pat
 
 
 _RESTRICTION = re.compile(
-    rf"(?:{_BAN_LABEL}시간[:：]?{CLOCK_SERIES})|"
+    rf"(?:{_BAN_LABEL}{_TIME_HEADING}{_TIME_QUALIFIER}{CLOCK_SERIES}{_TIME_SUFFIX}[)\]]?)|"
     r"(?:종일|하루종일)?(?:휴무|휴관|미운영|미접수|"
     rf"(?:신청|접수|운영|이용)(?:이|가|은|는|을|를)?(?:불가(?:능)?|금지|중단|하지않|{REFUSAL}))"
 )
 _CONDITION_CLOCK = re.compile(rf"{CLOCK_SERIES}(?:에는|은|는|에)?$")
 _CONDITION_SCOPE = re.compile(
-    rf"(?:(?P<dates>{CALENDAR.pattern})|(?P<days>{BREAK_SCOPE}))(?:에만|에는|만|은|는|에)?[:：T]?$"
+    rf"(?:(?P<dates>{CALENDAR.pattern})|(?P<days>{BREAK_SCOPE}))(?:에만|에는|만|은|는|에)?[:：T]?(?:{ADDITION_MARKER})?$"
 )
 _OPENING_LABEL = re.compile(rf"(?:매일|일일|{HOURS_LABEL})[:：]?$")
 _EXCEPTION_LINK = re.compile(
