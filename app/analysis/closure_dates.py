@@ -10,8 +10,10 @@ _DAY = (
     r"(?:일|\.)?(?:\([월화수목금토일](?:요일)?\))?"
 )
 _RANGE = r"[~∼～–—-]"
-_DATE_SET = rf"{_DAY}(?:(?:[,·、]|및|{_RANGE}){_DAY})*"
-CALENDAR = re.compile(rf"(?<!\d){_DATE_SET}")
+_CONNECTOR = r"(?:[,·、/;](?:그리고|및)?|그리고|및|와|과)"
+_DATE_SET = rf"{_DAY}(?:(?:{_CONNECTOR}|{_RANGE}){_DAY})*"
+ALTERNATIVE_DATES = re.compile(rf"{_DAY}(?:또는|혹은|아니면|내지|중){_DAY}")
+CALENDAR = re.compile(rf"(?<!\d)(?<!\d:){_DATE_SET}")
 _DAY_TOKEN = re.compile(_DAY)
 
 

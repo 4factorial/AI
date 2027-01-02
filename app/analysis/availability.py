@@ -15,9 +15,9 @@ from app.analysis.dates import (
     EXTRA_CLOCK,
     HOURS_LINE,
     LABEL,
-    OTHER_FIELD,
     OTHER_HOURS,
     PENDING_CHANGE,
+    SCHEDULE_BOUNDARY,
     UNCLEAR_HOURS,
     Week,
     Window,
@@ -47,9 +47,6 @@ SUSPENSION = re.compile(
     r"(?:모집|신청|접수)(?:기간|일정|마감)?(?:이|가|을|를|은|는)?(?:잠정)?중단"
 )
 UNSUPPORTED = re.compile(r"공휴일|법정휴일|요일별|격주")
-FIELD_BOUNDARY = re.compile(
-    rf"[,/·;|–—-](?=(?:{OTHER_FIELD}|신청|접수)(?:시간|일정|일시|기간|장소|방법)[:：]?)"
-)
 
 
 @dataclass(frozen=True)
@@ -77,21 +74,31 @@ class Availability:
     unknown: bool = False
     days_specified: bool = False
     weekly: Week = ()
+    deferred: tuple[DatedClosure, ...] = ()
 
     def revised(
-        self, change: "Availability", *, replaces_clock: bool = False
+        self,
+        change: "Availability",
+        *,
+        replaces_clock: bool = False,
+        window: Window = (None, None),
     ) -> "Availability":
         """Carry over only the constraints a partial revision does not replace."""
+        # Only now do we know the original start and the revised deadline.
+        try:
+            incoming = change.breaks | _dated_breaks(change.deferred, window)
+        except ValueError:
+            return Availability(unknown=True)
         return Availability(
             weekdays=change.weekdays if change.days_specified else self.weekdays,
-            breaks=_revised_breaks(self.breaks, change.breaks),
+            breaks=_revised_breaks(self.breaks, incoming),
             unknown=self.unknown or change.unknown,
             days_specified=self.days_specified or change.days_specified,
             weekly=change.weekly if replaces_clock or change.weekly else self.weekly,
         )
 
     def allows(self, day: date, at: time | None) -> bool | None:
-        if self.unknown:
+        if self.unknown or self.deferred:
             return None
         if day.weekday() not in self.weekdays:
             return False
@@ -167,7 +174,9 @@ def _suspended(source: str) -> bool:
     return bool(SUSPENSION.search(remaining))
 
 
-def _dated_breaks(closures: list[DatedClosure], window: Window) -> set[Break]:
+def _dated_breaks(
+    closures: list[DatedClosure] | tuple[DatedClosure, ...], window: Window
+) -> set[Break]:
     start, end = window
     pauses = set()
     for closure in closures:
@@ -190,12 +199,15 @@ def _dated_breaks(closures: list[DatedClosure], window: Window) -> set[Break]:
     return pauses
 
 
-def availability(*sources: str, window: Window = (None, None)) -> Availability:
+def availability(
+    *sources: str, window: Window = (None, None), inherit_start: bool = False
+) -> Availability:
     try:
         sources, week, closures = weekly_schedule(*sources)
         if any(_suspended(source) for source in sources):
             return Availability(unknown=True)
-        pauses = _dated_breaks(closures, window)
+        deferred = tuple(closures) if inherit_start else ()
+        pauses = set() if deferred else _dated_breaks(closures, window)
     except ValueError:
         return Availability(unknown=True)
     days = ALL_DAYS
@@ -209,7 +221,7 @@ def availability(*sources: str, window: Window = (None, None)) -> Availability:
         lines = (
             part
             for raw in text.splitlines()
-            for part in FIELD_BOUNDARY.split(schedule_line(raw))
+            for part in SCHEDULE_BOUNDARY.split(schedule_line(raw))
         )
         for line in lines:
             if not line:
@@ -275,4 +287,6 @@ def availability(*sources: str, window: Window = (None, None)) -> Availability:
                     return Availability(unknown=True)
                 allowed = weekdays(match["days"])
                 days &= ALL_DAYS - allowed if match["modifier"] else allowed
-    return Availability(days, frozenset(pauses), not days, days_specified, week)
+    return Availability(
+        days, frozenset(pauses), not days, days_specified, week, deferred
+    )
