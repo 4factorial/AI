@@ -3,18 +3,23 @@
 import asyncio
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
-from datetime import date, datetime
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, time
 from itertools import groupby
 
 from app.analysis.availability import BREAK_SUSPENSION, Availability, availability
 from app.analysis.dates import (
+    CLOCK_SERIES,
     EMPTY,
+    HOURS_LABEL,
     KST,
     Point,
     Window,
     application_window,
+    weekly_bounds,
+    weekly_schedule,
     with_labelled_hours,
+    without_event_updates,
 )
 from app.analysis.dates import resolve as resolve_points
 from app.analysis.notice import fields
@@ -26,6 +31,9 @@ from app.retrieval.catalog import Listing, catalog
 from app.retrieval.service import Retriever
 from app.schemas import RagResult
 
+# A pure clock correction may reuse an earlier period. Do not infer a
+# date from a partial, malformed or explicitly unsettled new schedule.
+CLOCK_UPDATE = re.compile(rf"{HOURS_LABEL}[:：]?{CLOCK_SERIES}")
 REVISION = re.compile(
     r"(?:접수|모집|신청)?(?:기간|기한|마감일)?(?:연장|정정|수정|변경|취소|철회|조기마감)"
 )
@@ -86,6 +94,10 @@ def _schedule(
     """Keep a daily schedule from either source, never join conflicting intervals."""
     if posted == date.min:
         return EMPTY, ""
+    try:
+        (text, attachment), week = weekly_schedule(text, attachment)
+    except ValueError:
+        return EMPTY, ""
     windows = []
     for part in (text, attachment):
         if not part:
@@ -105,6 +117,7 @@ def _schedule(
         # Even a source with only one date can supply the clock for both.
         for part in (text, attachment):
             start, end = with_labelled_hours((start, end), part)
+        start, end = weekly_bounds((start, end), week)
     except ValueError:
         return EMPTY, ""
     return (start, end), " ".join(part for _, part in windows)
@@ -147,7 +160,9 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         PENDING.search(BREAK_SUSPENSION.sub("", x) if hours.breaks else x)
         for x in sources
     )
-    limited = any(LIMIT.search(BENEFIT.sub("", x)) for x in sources)
+    limited = any(
+        LIMIT.search(without_event_updates(BENEFIT.sub("", x))) for x in sources
+    )
     (start, end), period = _schedule(text, attachment, row.title, posted)
     until_only = bool(
         not start
@@ -158,17 +173,28 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         )
         and not re.search(r"신청예정|접수예정|개시예정|부터접수|부터신청", period)
     )
-    # An explicit invitation with no start date can still have daily hours.
-    # Use the closing date only to parse wall clocks. Never supply a start
-    # date to the version resolver on behalf of the notice.
+    # Without a new start date, parse the wall clock independently. The
+    # anchor used for a clock-only correction must never become its deadline.
     clock_only = None
-    if end and not start and (until_only or revised):
+    pure_clock = (
+        revised
+        and not start
+        and not end
+        and bool(descriptions)
+        and all(CLOCK_UPDATE.fullmatch(part) for part in descriptions)
+    )
+    if pure_clock or (
+        end and not start and not hours.weekly and (until_only or revised)
+    ):
+        anchor = end or Point(datetime.combine(posted, time.min, KST), False)
+        limit = Point(anchor.at, False)
         try:
-            limit = Point(end.at, False)
             for part in (text, attachment):
-                limit, end = with_labelled_hours((limit, end), part)
+                limit, anchor = with_labelled_hours((limit, anchor), part)
             if limit.daily_close is not None:
                 clock_only = limit
+                if not pure_clock:
+                    end = anchor
         except ValueError:
             end = None
     invalid = (
@@ -178,7 +204,7 @@ def extract(row: Listing, query: ListQuery) -> tuple[tuple[str, str], Version] |
         or row.body is None
         or not row.analysis_id
         or row.analysis_id < 1
-        or not end
+        or (not end and not clock_only)
         or limited
     )
     method = None
@@ -254,16 +280,37 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
         ):
             sources = []
         if not v.revised or v.start:
+            start = v.start
             clock = v.clock_only or v.start
             rule = v.hours
             until_only = v.until_only
         else:
-            # A new daily clock supersedes the previous hours. The original
-            # starting date still bounds eligibility, even after an extension.
-            clock = v.clock_only or clock
-            rule = rule.revised(v.hours)
-        start = v.start or (start if v.revised else None)
-        end = v.end
+            # Replace both the daily filter and the absolute opening bound.
+            # The correction's posting date is never the start of the period.
+            if v.hours.weekly:
+                clock = None
+                if start:
+                    start, _ = weekly_bounds(
+                        (Point(start.at, False), None), v.hours.weekly
+                    )
+            elif v.clock_only:
+                clock = v.clock_only
+                if start:
+                    start = replace(
+                        clock,
+                        at=datetime.combine(start.at.date(), clock.at.time(), KST),
+                    )
+            rule = rule.revised(v.hours, replaces_clock=v.clock_only is not None)
+        if v.end is not None:
+            end = v.end
+        elif v.clock_only and v.clock_only.daily_close is not None and end:
+            # The date is inherited only when both the old date and the
+            # replacement wall clock are known. Never extend a date by guess.
+            end = Point(
+                datetime.combine(end.at.date(), v.clock_only.daily_close, KST), True
+            )
+        else:
+            ambiguous = True
         campus = v.campus if v.campus is not None or not v.revised else campus
         method = v.method or (method if v.revised else None)
         if v.source:
@@ -283,14 +330,14 @@ def resolve(versions: list[Version], query: ListQuery) -> Match | None:
         or (start and start.at > end.at)
     ):
         raise Uncertain
-    for mark in (start, end):
-        if mark and day == mark.at.date() and (not mark.timed or query.at is None):
-            raise Uncertain
     allowed = rule.allows(day, query.at)
     if allowed is None:
         raise Uncertain
     if not allowed:
         return None
+    for mark in (start, end):
+        if mark and day == mark.at.date() and (not mark.timed or query.at is None):
+            raise Uncertain
     if clock:
         within = clock.within_hours(query.at)
         if within is None:

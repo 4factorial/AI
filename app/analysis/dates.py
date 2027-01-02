@@ -27,7 +27,7 @@ CLOCK_SPAN = rf"{CLOCK.pattern}[~∼～–—-]{CLOCK.pattern}"
 BREAK_LABEL = r"(?:점심|휴게|휴식)(?:시간)?"
 RANGE_SEPARATOR = r"(?:[,/·、;]|및|그리고)"
 CLOCK_SERIES = rf"{CLOCK_SPAN}(?:{RANGE_SEPARATOR}{CLOCK_SPAN})*"
-BREAK_FIELD = re.compile(rf"^[-•·※▶]*[(\[【]?(?:{CLOCK_SERIES})?{BREAK_LABEL}")
+
 DASH = re.compile(r"(?:부터)?(?:[~∼～–—-]|부터)")
 PREFIX = re.compile(
     r"^[)\]]?(?:은|는|이|가)?(?:[:：·▶○-])?(?:연장|변경후|온라인)?[:：~∼～]?"
@@ -188,13 +188,25 @@ def _skip_date_notes(tail: str) -> str:
 
 def _check_closing_tail(tail: str) -> None:
     """Do not select a date if its own field still offers alternatives."""
-    if _next_section(tail) or BREAK_FIELD.match(tail):
+    # Consume only the break itself. A following alternative date or
+    # qualification still belongs to the deadline, even in the same note.
+    after_break = False
+    while pause := BREAK_FIELD.match(tail):
+        after_break = True
+        tail = tail[pause.end() :].lstrip(".,/·;:※)]】")
+    tail = without_event_updates(tail).lstrip(".,/·;:※)]】")
+    # An application heading can itself be the warning ("신청 기한 미정").
+    if PENDING_DEADLINE.match(tail):
+        raise ValueError("conditional deadline")
+    if _next_section(tail):
         return
+    if DEADLINE_WARNING.search(re.split(r"[)\]】]", tail, maxsplit=1)[0]):
+        raise ValueError("conditional deadline")
     # Check the entire qualifying note, stopping before another field.
     prefix = re.match(FIELD_PREFIX, tail)
     if (
         prefix
-        and prefix[0].endswith(("(", "["))
+        and (after_break or prefix[0].endswith(("(", "[")))
         and re.search(
             r"후확정|(?:변경|확정|연장|취소|검토)예정|미확정|연장검토|기한미정",
             re.split(r"[()\[\]]", tail[prefix.end() :], maxsplit=1)[0],
@@ -236,7 +248,7 @@ def updated_deadline(old: Point, tail: str, *, strict: bool = False) -> Point:
     if strict:
         # In "(1월 5일까지 연장)" the suffix completes the replacement date.
         remaining = re.sub(r"^(?:까지|로서|로)연장", "", remaining)
-        remaining = _skip_date_notes(remaining)
+        remaining = without_event_updates(_skip_date_notes(remaining))
         _check_closing_tail(remaining)
     if new.at.date() < old.at.date() or (
         new.at.date() == old.at.date()
@@ -260,12 +272,60 @@ DAY_GROUP = (
     rf"평일|주말|{DAY_NAME}(?:[~∼–-]{DAY_NAME}|(?:(?:[·ㆍᆞ,・/]|및){DAY_NAME})+)"
     r"|[월화수목금토일]요일"
 )
+WEEK = "월화수목금토일"
+ALL_DAYS = frozenset(range(7))
+BREAK_SCOPE = rf"(?:매일|{DAY_GROUP})(?:에만|만|한정|에는|은|는|에)?"
+BREAK_CLAUSE = re.compile(
+    rf"(?:(?P<scope>{BREAK_SCOPE})[:：]?)?(?:"
+    rf"{BREAK_LABEL}[:：]?[(\[]?(?:(?P<inner>{BREAK_SCOPE})[)\]]?[:：]?)?"
+    rf"(?P<after>{CLOCK_SERIES})|"
+    rf"(?P<before>{CLOCK_SERIES})[:：]?{BREAK_LABEL}(?=접수|신청|제외|불가|중단|휴무|[)\],;/]|$))"
+    rf"(?:접수|신청)?(?:제외|불가|중단|휴무)?"
+    rf"(?:[(\[](?P<suffix>{BREAK_SCOPE})[)\]])?"
+)
+BREAK_FIELD = re.compile(rf"^[-•·※▶,;]*[(\[【]?{BREAK_CLAUSE.pattern}")
+PENDING_CHANGE = r"(?:(?:변경|변동|조정|연장)(?:예정|가능|될수|검토)|확정예정|미확정|미정|추후공지|추후확정)"
+DEADLINE_LABEL = (
+    r"(?:신청|접수|모집|지원)?(?:기간|기한|마감(?:일시|일)?)(?:이|은|는|가)?[:：]?"
+)
+DEADLINE_WARNING = re.compile(DEADLINE_LABEL + PENDING_CHANGE)
+PENDING_DEADLINE = re.compile(
+    rf"^[(\[【]?(?:단,?)?(?:{DEADLINE_LABEL})?{PENDING_CHANGE}"
+)
+
+
+# A named, separate schedule may be undecided. Remove just that field so
+# a subsequent application warning in the same note still takes effect.
+EVENT_UPDATE = re.compile(
+    r"(?:면접|필기시험|시험|심사|결과발표|합격자발표|발표|교육|수업|강의|행사)"
+    rf"(?:기간|일시|일정|일자|일|시간)(?:이|은|는|가)?[:：]?{PENDING_CHANGE}"
+)
+
+
+def without_event_updates(text: str) -> str:
+    return EVENT_UPDATE.sub("", text)
+
+
+def weekdays(value: str) -> frozenset[int]:
+    if value == "평일":
+        return frozenset(range(5))
+    if value == "주말":
+        return frozenset((5, 6))
+    days = [WEEK.index(c) for c in value.replace("요일", "") if c in WEEK]
+    if re.search("[~∼–-]", value):
+        first, last = days
+        return frozenset((first + i) % 7 for i in range((last - first) % 7 + 1))
+    return frozenset(days)
+
+
+DAY_ANY = re.compile(DAY_GROUP)
 DAY_PREFIX = re.compile(rf"^(?:{DAY_GROUP})(?:에만|만|한정|에는|은|는)?")
 
 
 def _hours_value(text: str) -> str:
     # Handle both "(평일만) 09:00~16:00" and "평일만 (09:00~16:00)".
     value = DAY_PREFIX.sub("", text.lstrip("([【"), count=1)
+    value = HOURS_LINE.sub("", value, count=1)
     return value.lstrip(")]】[:：(【")
 
 
@@ -275,8 +335,13 @@ OTHER_FIELD = r"(?:면접|시험|상담|문의|전화|행사|교육|수업|강�
 OTHER_HOURS = re.compile("^" + OTHER_FIELD)
 
 
+FIELD_BOUNDARY = re.compile(
+    rf"[,/·;|–—-](?={OTHER_FIELD}(?:시간|일정|일시|기간|장소|방법)[:：]?)"
+)
+
+
 def weekday_clock(line: str) -> str | None:
-    if not DAY_PREFIX.match(line):
+    if not DAY_PREFIX.match(line) or BREAK_FIELD.match(line):
         return None
     value = _hours_value(line)
     return value if CLOCK.match(value) else None
@@ -313,6 +378,105 @@ def clock_ranges(
     if any(right < left for left, right in slots):
         raise ValueError("overnight office hours")
     return tuple(slots), tail
+
+
+type Slots = tuple[tuple[time, time], ...]
+type Week = tuple[Slots, ...]
+
+# Split explicit weekly alternatives before the daily parser sees them as
+# contradictory copies of the same clock. Keep restrictions and other fields.
+WEEKLY_CLOCK = re.compile(
+    rf"(?:{HOURS_LABEL})?[(\[]?(?P<days>{DAY_GROUP})(?:에만|만|한정|에는|은|는)?"
+    rf"(?:{HOURS_LABEL})?[:：]?[(\[]?(?P<times>{CLOCK_SERIES})"
+)
+
+
+def _scope_breaks(text: str, days: str) -> str:
+    """A break inherits its preceding weekday row unless explicitly scoped."""
+
+    def scope_break(clause: re.Match[str]) -> str:
+        if any(clause[name] for name in ("scope", "inner", "suffix")):
+            return clause[0]
+        return days + clause[0]
+
+    return BREAK_CLAUSE.sub(scope_break, text)
+
+
+def weekly_schedule(*sources: str) -> tuple[tuple[str, ...], Week]:
+    """Collect disjoint weekday clocks across the notice and its attachment."""
+    if sum(len(DAY_ANY.findall(compact(source))) for source in sources) < 2:
+        return sources, ()
+    entries = []
+    cleaned = []
+    for source in sources:
+        lines = []
+        unrelated = False
+        for raw in source.splitlines():
+            line = schedule_line(raw)
+            if LABEL.search(line) or HOURS_LINE.match(line):
+                unrelated = False
+            elif OTHER_HOURS.match(line):
+                unrelated = True
+            if unrelated:
+                lines.append(raw)
+                continue
+            # A range qualifying a break is not a session.
+            pieces = []
+            # Mask break spans without shifting offsets in the original line.
+            scan = BREAK_CLAUSE.sub(lambda m: " " * len(m[0]), line)
+            scan = FIELD_BOUNDARY.split(scan, maxsplit=1)[0]
+            day_clocks = list(WEEKLY_CLOCK.finditer(scan))
+            if not day_clocks:
+                lines.append(raw)
+                continue
+            pieces.append(line[: day_clocks[0].start()])
+            for index, match in enumerate(day_clocks):
+                if re.match(
+                    r"^(?:[,/·、;]|및|그리고|또는)(?=오전|오후|\d{1,2}[:시])",
+                    scan[match.end() :],
+                ):
+                    raise ValueError("unclear weekday hours")
+                entries.append((match["days"], match["times"]))
+                # A row owns the text up to the next schedule on this line.
+                stop = (
+                    day_clocks[index + 1].start()
+                    if index + 1 < len(day_clocks)
+                    else len(line)
+                )
+                pieces.append(_scope_breaks(line[match.end() : stop], match["days"]))
+            lines.append("".join(pieces).strip(" ,·/;()[]"))
+        cleaned.append("\n".join(lines))
+    if len(entries) < 2:
+        return sources, ()
+    week: list[Slots] = [()] * 7
+    for names, value in entries:
+        slots, rest = clock_ranges(date.min, *clock_range(value, date.min))
+        if rest:
+            raise ValueError("invalid weekday hours")
+        for day in weekdays(names):
+            if week[day] and week[day] != slots:
+                raise ValueError("conflicting weekday hours")
+            week[day] = slots
+    return tuple(cleaned), tuple(week)
+
+
+def weekly_bounds(window: Window, week: Week) -> Window:
+    """Use the first and last day's own clocks; never borrow another day's hours."""
+    if not week:
+        return window
+
+    def bound(point: Point | None, opening: bool) -> Point | None:
+        if not point:
+            return None
+        slots = week[point.at.weekday()]
+        if not slots:
+            return point
+        at = slots[0][0] if opening else slots[-1][1]
+        if (point.timed and point.at.time() != at) or point.daily_close is not None:
+            raise ValueError("inconsistent weekly bounds")
+        return Point(datetime.combine(point.at.date(), at, KST), True)
+
+    return bound(window[0], True), bound(window[1], False)
 
 
 def _with_hours(
@@ -354,6 +518,8 @@ def _daily_range(
         marker = DAILY.match(rest)
         if marker:
             value = _hours_value(rest[marker.end() :])
+            if re.match(BREAK_LABEL, value):
+                break
         elif weekday_value := weekday_clock(schedule_line(rest)):
             value = weekday_value
         elif rest.startswith("(") and not end.timed and not BREAK_FIELD.match(rest):
@@ -377,6 +543,8 @@ def with_labelled_hours(window: Window, text: str) -> Window:
     for raw in text.splitlines():
         line = schedule_line(raw)
         marker = HOURS_LINE.match(line)
+        if BREAK_FIELD.match(line):
+            continue
         if marker:
             unrelated = False
             value = _hours_value(line[marker.end() :])
@@ -479,10 +647,12 @@ def application_window(
     text: str, posted: date, *, course_registration: bool = False, strict: bool = False
 ) -> Window | None:
     """None permits another source. EMPTY indicates conflicting/invalid evidence."""
-    s = compact(text)
     starts, ends = set(), set()
     repeated: list[tuple[str, str]] = []
     try:
+        if strict:
+            (text,), week = weekly_schedule(text)
+        s = compact(text)
         for m in LABEL.finditer(s):
             before = s[max(0, m.start() - 20) : m.start()]
             if ADMIN_PREFIX.search(before):
@@ -527,6 +697,7 @@ def application_window(
                 end = merge_bound(end, detail)
         if strict:
             start, end = with_labelled_hours((start, end), text)
+            start, end = weekly_bounds((start, end), week)
     except ValueError:
         return EMPTY
     if (
