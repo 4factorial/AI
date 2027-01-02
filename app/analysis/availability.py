@@ -1,7 +1,7 @@
 """Restrictions on application hours, evaluated in Korean local time."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, time
 
 from app.analysis.closure_dates import ClosureRule, date_spans
@@ -11,7 +11,6 @@ from app.analysis.dates import (
     BREAK_CLAUSE,
     BREAK_LABEL,
     DAILY,
-    DAY_ANY,
     DAY_GROUP,
     EXTRA_CLOCK,
     HOURS_LINE,
@@ -21,6 +20,7 @@ from app.analysis.dates import (
     UNCLEAR_HOURS,
     Week,
     Window,
+    break_weekdays,
     clock_range,
     clock_ranges,
     continues_break,
@@ -55,6 +55,7 @@ class Break:
     start: time
     end: time | None
     span: tuple[date, date] | None = None
+    label: str | None = None
 
 
 def _revised_breaks(
@@ -62,9 +63,25 @@ def _revised_breaks(
 ) -> frozenset[Break]:
     if not changes:
         return original
-    # Adding a one-off closure must not erase daily breaks or unrelated dates.
-    replaced = {item.span for item in changes}
-    return changes | frozenset(item for item in original if item.span not in replaced)
+    # A date-specific replacement owns its exact span. Recurring bans
+    # have no span: they are additive unless the same named break changes.
+    replaced = {item.span for item in changes if item.span is not None}
+    changed_days: dict[str, set[int]] = {}
+    for item in changes:
+        if item.span is None and item.label:
+            changed_days.setdefault(item.label, set()).update(item.days)
+
+    merged = set(changes)
+    for item in original:
+        if item.span in replaced:
+            continue
+        if item.span is None and item.label and item.label in changed_days:
+            days = item.days - changed_days[item.label]
+            if days:
+                merged.add(replace(item, days=days))
+        else:
+            merged.add(item)
+    return frozenset(merged)
 
 
 @dataclass(frozen=True)
@@ -133,16 +150,8 @@ def _breaks(line: str) -> tuple[str, set[Break]]:
     previous_end = None
     previous_days = ALL_DAYS
     for clause in BREAK_CLAUSE.finditer(line):
-        scopes = [clause[k] for k in ("scope", "inner", "suffix") if clause[k]]
-        # A continued list may repeat the ban but give the weekday only once.
-        days = (
-            previous_days
-            if not scopes and continues_break(previous_end, clause)
-            else ALL_DAYS
-        )
-        for scope in scopes:
-            if match := DAY_ANY.match(scope):
-                days &= weekdays(match[0])
+        fallback = previous_days if continues_break(previous_end, clause) else ALL_DAYS
+        days = break_weekdays(clause, fallback)
         value = clause["before"] or clause["after"]
         slots, tail = clock_ranges(date.min, *clock_range(value, date.min))
         if not days or tail or any(a >= b for a, b in slots):
@@ -155,7 +164,9 @@ def _breaks(line: str) -> tuple[str, set[Break]]:
             rest[extra.end() :]
         ):
             raise ValueError("incomplete break")
-        pauses.update(Break(days, a, b) for a, b in slots)
+        label = BREAK.search(clause[0])
+        name = label[0].removesuffix("시간") if label else None
+        pauses.update(Break(days, a, b, label=name) for a, b in slots)
         previous_days, previous_end = days, clause.end()
     remaining = BREAK_CLAUSE.sub("", line)
     if BREAK.search(remaining) or UNCLEAR_HOURS.search(remaining):
@@ -206,7 +217,7 @@ def _closure_breaks(
                     span and span[0] == span[1] and span[0].weekday() not in days
                 ):
                     raise ValueError("inconsistent day qualifier")
-                pauses.add(Break(days, part.start, part.end, span))
+                pauses.add(replace(part, days=days, span=span))
     return pauses
 
 

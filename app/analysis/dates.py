@@ -426,6 +426,20 @@ WEEKLY_CLOCK = re.compile(
 )
 
 
+def break_weekdays(
+    clause: re.Match[str], fallback: frozenset[int] = ALL_DAYS
+) -> frozenset[int]:
+    """Intersect explicit qualifiers; only an unqualified row inherits days."""
+    scopes = [clause[key] for key in ("scope", "inner", "suffix") if clause[key]]
+    if not scopes:
+        return fallback
+    days = ALL_DAYS
+    for scope in scopes:
+        if match := DAY_ANY.match(scope):
+            days &= weekdays(match[0])
+    return days
+
+
 def continues_break(previous_end: int | None, clause: re.Match[str]) -> bool:
     """A compacted line can have adjacent exclusions without a delimiter."""
     if previous_end is None:
@@ -496,8 +510,18 @@ def _check_closure_tail(rest: str) -> None:
         raise ValueError("unclear dated restriction")
 
 
-def _break_end(line: str, clause: re.Match[str], limit: int | None = None) -> int:
-    """Include repeated bans only up to the next independent condition."""
+def _collect_breaks(
+    line: str,
+    clause: re.Match[str],
+    dates: str | None,
+    days: frozenset[int] | None = None,
+    limit: int | None = None,
+) -> tuple[int, list[ClosureRule]]:
+    """Keep each matched clause, never the brackets or connectors between them."""
+    rules = [ClosureRule(dates, clause[0], days)]
+    inherited = break_weekdays(clause)
+    if days is not None:
+        inherited &= days
     stop = clause.end()
     while more := BREAK_CLAUSE.search(
         line, stop, len(line) if limit is None else limit
@@ -506,8 +530,9 @@ def _break_end(line: str, clause: re.Match[str], limit: int | None = None) -> in
             more[name] for name in ("scope", "inner", "suffix")
         ):
             break
+        rules.append(ClosureRule(dates, more[0], inherited))
         stop = more.end()
-    return stop
+    return stop, rules
 
 
 def _dated_line(line: str) -> tuple[str, list[ClosureRule]]:
@@ -533,26 +558,25 @@ def _dated_line(line: str) -> tuple[str, list[ClosureRule]]:
         if ban:
             prefix = prefix[: ban.start()]
         if clause:
-            stop = _break_end(line, clause)
-            hours = line[cursor:stop]
+            stop, rules = _collect_breaks(line, clause, marker[0])
         elif _INCOMPLETE_BAN.match(line, cursor):
             raise ValueError("incomplete dated closure hours")
         elif full := _ALL_DAY.match(line, cursor):
-            hours = None
+            rules = [ClosureRule(marker[0], None)]
             stop = full.end()
         elif under_ban and (full := _WHOLE_DAY.match(line, cursor)):
             # The leading ban supplies the action in "운영 중단: <date> 종일".
-            hours = None
+            rules = [ClosureRule(marker[0], None)]
             stop = full.end()
         elif under_ban:
             clocks = _BAN_RANGES.match(line, cursor)
             if not clocks:
                 raise ValueError("missing dated closure hours")
-            hours = clocks[0] + "접수불가"
+            rules = [ClosureRule(marker[0], clocks[0] + "접수불가")]
             stop = clocks.end()
         elif heading := _CLOSED_DAYS.search(prefix):
             prefix = prefix[: heading.start()]
-            hours = None
+            rules = [ClosureRule(marker[0], None)]
             stop = marker.end()
         else:
             tail = line[cursor:]
@@ -569,7 +593,7 @@ def _dated_line(line: str) -> tuple[str, list[ClosureRule]]:
             continue
         _check_closure_tail(line[stop:])
         pieces.append(prefix)
-        closures.append(ClosureRule(marker[0], hours))
+        closures.extend(rules)
         offset = stop
     pieces.append(line[offset:])
     remaining = "".join(pieces)
@@ -701,13 +725,12 @@ def _schedule_conditions(line: str) -> tuple[str, list[ClosureRule]]:
         # Record the exception directly. Leave the next clause to
         # its own predicate, including when it also contains a negation.
         if timed:
-            stop = _break_end(line, timed, limit)
-            hours = line[after:stop]
+            stop, rules = _collect_breaks(line, timed, condition.dates, days, limit)
+            exceptions.extend(rules)
         else:
             stop = all_day.end()
-            hours = None
+            exceptions.append(ClosureRule(condition.dates, None, days))
         _check_closure_tail(line[stop:limit])
-        exceptions.append(ClosureRule(condition.dates, hours, days))
         offset = stop
     opening.append(line[offset:])
     return "".join(opening), exceptions
