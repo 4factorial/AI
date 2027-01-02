@@ -197,3 +197,105 @@ def test_inherited_window_does_not_guess_ambiguous_year():
     change = "신청 마감: 2029-03-05 16:00\n3월 4일 11:00~12:00 접수 불가"
     with pytest.raises(Uncertain):
         select(PERIOD, SAT, time(11), [change])
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        "토요일 휴무가 아니지만 신청은 받지 않습니다",
+        "토요일 휴무가 아니지만 (14:00~15:00 접수 불가)",
+    ],
+)
+def test_weekday_correction_keeps_lunch_and_other_hours(exception):
+    original = "신청기간: 2028-03-01~2028-03-12 매일 09:00~16:00\n점심시간 12:00~13:00\n평일 10:00~11:00 접수 불가"
+    correction = "신청 마감: 2028-03-12 16:00\n" + exception
+    tue = date(2028, 3, 7)
+    assert not select(original, tue, time(12, 30), [correction])
+    assert not select(original, tue, time(10, 30), [correction])
+    assert select(original, tue, time(13), [correction]).ids == (71, 72)
+    assert not select(original, SAT, time(14, 30), [correction])
+    assert not select(original, SAT, time(12, 30), [correction])
+
+
+def test_named_break_revision_only_replaces_specified_days():
+    old = availability("점심시간 12:00~13:00\n휴게시간 15:00~15:30")
+    updated = old.revised(availability("토요일 점심시간 13:00~14:00"))
+    assert updated.allows(THU, time(12, 30)) is False
+    assert updated.allows(SAT, time(12, 30)) is True
+    assert updated.allows(SAT, time(13, 30)) is False
+    assert updated.allows(SAT, time(15, 10)) is False
+
+
+@pytest.mark.parametrize(
+    "old", ["접수 불가 시간: 10:00~11:00", "10:00~11:00 접수 불가"]
+)
+@pytest.mark.parametrize(
+    "new", ["접수 불가 시간: 14:00~15:00", "14:00~15:00 접수 불가"]
+)
+def test_deadline_revision_moves_recurring_ban_only(old, new):
+    original = (
+        "신청기간: 2028-03-01~2028-03-12 매일 09:00~16:00\n점심시간 12:00~13:00\n" + old
+    )
+    change = "신청 마감: 2028-03-12 16:00\n" + new
+    assert not select(original, THU, time(10, 30))
+    assert select(original, THU, time(10, 30), [change]).ids == (71, 72)
+    assert not select(original, THU, time(12, 30), [change])
+    assert not select(original, THU, time(14, 30), [change])
+    assert select(original, THU, time(15), [change])
+
+
+@pytest.mark.parametrize(
+    "new", ["추가 접수 불가 시간: 14:00~15:00", "접수 불가 시간: 14:00~15:00 추가"]
+)
+def test_explicit_extra_recurring_ban_preserves_original(new):
+    rule = availability("접수 불가 시간: 10:00~11:00").revised(availability(new))
+    assert rule.allows(SAT, time(10, 30)) is False
+    assert rule.allows(SAT, time(14, 30)) is False
+    assert rule.allows(SAT, time(11)) is True
+
+
+def test_recurring_ban_change_keeps_other_weekdays_and_other_restrictions():
+    original = availability(
+        "접수 불가 시간: 10:00~11:00\n휴게시간 12:00~13:00\n2028-03-04 15:00~16:00 접수 불가"
+    )
+    updated = original.revised(availability("토요일 접수 불가 시간: 14:00~15:00"))
+    assert updated.allows(SAT, time(10, 30)) is True
+    assert updated.allows(SAT, time(12, 30)) is False
+    assert updated.allows(SAT, time(14, 30)) is False
+    assert updated.allows(SAT, time(15, 30)) is False
+    assert updated.allows(THU, time(10, 30)) is False
+    assert updated.allows(THU, time(14, 30)) is True
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "추가 접수 불가 시간: 14:00~15:00, 15:30~16:00 접수 불가",
+        "추가 14:00~15:00 접수 불가, 15:30~16:00 접수 불가",
+        "추가 접수 불가 시간: 14:00~15:00, (15:30~16:00 접수 불가)",
+        "추가 접수 불가 시간: 14:00~15:00, 접수 불가 시간: 15:30~16:00",
+        "14:00~15:00 접수 불가 및 15:30~16:00 접수 불가 추가",
+    ],
+)
+def test_connected_additions_do_not_replace_old_ban(extra):
+    old = (
+        "신청기간: 2028-03-01~2028-03-12 매일 09:00~16:00\n접수 불가 시간: 10:00~11:00"
+    )
+    change = "신청 마감: 2028-03-12 16:00\n" + extra
+    for at in (time(10, 30), time(14, 30), time(15, 45)):
+        assert not select(old, SAT, at, [change])
+    assert select(old, SAT, time(15, 10), [change]).ids == (71, 72)
+
+
+def test_add_marker_stops_before_independent_lunch_change():
+    old = availability("접수 불가 시간: 10:00~11:00\n점심시간 12:00~13:00")
+    updated = old.revised(
+        availability(
+            "추가 토요일 14:00~15:00 접수 불가, 15:30~16:00 접수 불가, 점심시간 11:00~12:00"
+        )
+    )
+    assert updated.allows(SAT, time(10, 30)) is False
+    assert updated.allows(SAT, time(11, 30)) is False
+    assert updated.allows(SAT, time(12, 30)) is True
+    assert updated.allows(SAT, time(15, 45)) is False
+    assert updated.allows(THU, time(15, 45)) is True

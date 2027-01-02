@@ -1,29 +1,30 @@
 """Restrictions on application hours, evaluated in Korean local time."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, time
 
-from app.analysis.closure_dates import DatedClosure, date_spans
+from app.analysis.closure_dates import ClosureRule, date_spans
+from app.analysis.closure_polarity import PENDING_CHANGE
 from app.analysis.dates import (
     ALL_DAYS,
     BREAK_CLAUSE,
     BREAK_LABEL,
     DAILY,
-    DAY_ANY,
     DAY_GROUP,
+    DENIAL,
     EXTRA_CLOCK,
     HOURS_LINE,
     LABEL,
     OTHER_HOURS,
-    PENDING_CHANGE,
-    SCHEDULE_BOUNDARY,
     UNCLEAR_HOURS,
     Week,
     Window,
+    break_weekdays,
     clock_range,
     clock_ranges,
     continues_break,
+    schedule_fields,
     schedule_line,
     weekday_clock,
     weekdays,
@@ -40,6 +41,9 @@ DATE_NOTE = re.compile(
     r"\d{1,2}(?:월|[./-])\d{1,2}(?:일|\.)?\([월화수목금토일](?:요일)?\)"
 )
 BREAK = re.compile(BREAK_LABEL)
+BAN = re.compile(DENIAL)
+ADDITION = re.compile(r"추가(?:로|된)?[:：]?$")
+
 PENDING_BREAK = re.compile(
     rf"^[)\]】]*[:：]?[(\[【]?(?:여부|예정|가능|{PENDING_CHANGE})"
 )
@@ -55,6 +59,8 @@ class Break:
     start: time
     end: time | None
     span: tuple[date, date] | None = None
+    label: str | None = None
+    added: bool = False
 
 
 def _revised_breaks(
@@ -62,9 +68,27 @@ def _revised_breaks(
 ) -> frozenset[Break]:
     if not changes:
         return original
-    # Adding a one-off closure must not erase daily breaks or unrelated dates.
-    replaced = {item.span for item in changes}
-    return changes | frozenset(item for item in original if item.span not in replaced)
+    # Date-specific corrections replace their span. A recurring correction
+    # replaces only matching days of the same rule, unless marked as added.
+    replaced = {
+        item.span for item in changes if item.span is not None and not item.added
+    }
+    changed_days: dict[str, set[int]] = {}
+    for item in changes:
+        if item.span is None and item.label and not item.added:
+            changed_days.setdefault(item.label, set()).update(item.days)
+
+    merged = set(changes)
+    for item in original:
+        if item.span in replaced:
+            continue
+        if item.span is None and item.label and item.label in changed_days:
+            days = item.days - changed_days[item.label]
+            if days:
+                merged.add(replace(item, days=days))
+        else:
+            merged.add(item)
+    return frozenset(merged)
 
 
 @dataclass(frozen=True)
@@ -74,7 +98,7 @@ class Availability:
     unknown: bool = False
     days_specified: bool = False
     weekly: Week = ()
-    deferred: tuple[DatedClosure, ...] = ()
+    deferred: tuple[ClosureRule, ...] = ()
 
     def revised(
         self,
@@ -86,7 +110,7 @@ class Availability:
         """Carry over only the constraints a partial revision does not replace."""
         # Only now do we know the original start and the revised deadline.
         try:
-            incoming = change.breaks | _dated_breaks(change.deferred, window)
+            incoming = change.breaks | _closure_breaks(change.deferred, window)
         except ValueError:
             return Availability(unknown=True)
         return Availability(
@@ -130,19 +154,13 @@ class Availability:
 def _breaks(line: str) -> tuple[str, set[Break]]:
     """Separate admission weekdays from day qualifiers on individual breaks."""
     pauses = set()
+    group: list[Break] = []
     previous_end = None
     previous_days = ALL_DAYS
     for clause in BREAK_CLAUSE.finditer(line):
-        scopes = [clause[k] for k in ("scope", "inner", "suffix") if clause[k]]
-        # A continued list may repeat the ban but give the weekday only once.
-        days = (
-            previous_days
-            if not scopes and continues_break(previous_end, clause)
-            else ALL_DAYS
-        )
-        for scope in scopes:
-            if match := DAY_ANY.match(scope):
-                days &= weekdays(match[0])
+        continued = continues_break(previous_end, clause)
+        fallback = previous_days if continued else ALL_DAYS
+        days = break_weekdays(clause, fallback)
         value = clause["before"] or clause["after"]
         slots, tail = clock_ranges(date.min, *clock_range(value, date.min))
         if not days or tail or any(a >= b for a, b in slots):
@@ -155,8 +173,24 @@ def _breaks(line: str) -> tuple[str, set[Break]]:
             rest[extra.end() :]
         ):
             raise ValueError("incomplete break")
-        pauses.update(Break(days, a, b) for a, b in slots)
+        # "접수 불가 시간: 10~11" and "10~11 접수 불가" name the same
+        # recurring restriction. A lunch break marked "제외" stays lunch.
+        label = BREAK.search(clause[0]) or BAN.search(clause[0])
+        name = label[0].removesuffix("시간") if label else None
+        # An addition marker qualifies the connected group on either side.
+        # Finish that group before a separate field or different restriction.
+        if group and (not continued or group[-1].label != name):
+            pauses.update(group)
+            group = []
+        added = bool(group and group[0].added) or bool(
+            ADDITION.search(line, 0, clause.start())
+        )
+        if rest.startswith("추가"):
+            group = [replace(item, added=True) for item in group]
+            added = True
+        group.extend(Break(days, a, b, label=name, added=added) for a, b in slots)
         previous_days, previous_end = days, clause.end()
+    pauses.update(group)
     remaining = BREAK_CLAUSE.sub("", line)
     if BREAK.search(remaining) or UNCLEAR_HOURS.search(remaining):
         raise ValueError("unspecified break")
@@ -174,16 +208,20 @@ def _suspended(source: str) -> bool:
     return bool(SUSPENSION.search(remaining))
 
 
-def _dated_breaks(
-    closures: list[DatedClosure] | tuple[DatedClosure, ...], window: Window
+def _closure_breaks(
+    closures: list[ClosureRule] | tuple[ClosureRule, ...], window: Window
 ) -> set[Break]:
     start, end = window
     pauses = set()
     for closure in closures:
-        spans = date_spans(
-            closure.dates,
-            start.at.date() if start else None,
-            end.at.date() if end else None,
+        spans = (
+            date_spans(
+                closure.dates,
+                start.at.date() if start else None,
+                end.at.date() if end else None,
+            )
+            if closure.dates
+            else [None]
         )
         if closure.hours is None:
             parts = {Break(ALL_DAYS, time.min, None)}
@@ -193,9 +231,16 @@ def _dated_breaks(
                 raise ValueError("ambiguous dated break")
         for span in spans:
             for part in parts:
-                if span[0] == span[1] and span[0].weekday() not in part.days:
+                days = (
+                    part.days
+                    if closure.weekdays is None
+                    else part.days & closure.weekdays
+                )
+                if not days or (
+                    span and span[0] == span[1] and span[0].weekday() not in days
+                ):
                     raise ValueError("inconsistent day qualifier")
-                pauses.add(Break(part.days, part.start, part.end, span))
+                pauses.add(replace(part, days=days, span=span))
     return pauses
 
 
@@ -207,7 +252,7 @@ def availability(
         if any(_suspended(source) for source in sources):
             return Availability(unknown=True)
         deferred = tuple(closures) if inherit_start else ()
-        pauses = set() if deferred else _dated_breaks(closures, window)
+        pauses = set() if deferred else _closure_breaks(closures, window)
     except ValueError:
         return Availability(unknown=True)
     days = ALL_DAYS
@@ -218,11 +263,7 @@ def availability(
         unrelated = False
         # Split only on labelled section boundaries. A comma followed by
         # another time range is still part of the current break.
-        lines = (
-            part
-            for raw in text.splitlines()
-            for part in SCHEDULE_BOUNDARY.split(schedule_line(raw))
-        )
+        lines = (part for raw in text.splitlines() for part in schedule_fields(raw))
         for line in lines:
             if not line:
                 continue
@@ -252,6 +293,7 @@ def availability(
                 if unrelated or not (
                     BREAK.match(line)
                     or BREAK_CLAUSE.match(line)
+                    or (line.startswith("추가") and BREAK_CLAUSE.search(line))
                     or explicit_day
                     or UNCLEAR_HOURS.search(line)
                 ):

@@ -18,9 +18,12 @@ _DAY_TOKEN = re.compile(_DAY)
 
 
 @dataclass(frozen=True)
-class DatedClosure:
-    dates: str
+class ClosureRule:
+    """An exception to the opening schedule, scoped by dates and/or weekdays."""
+
+    dates: str | None
     hours: str | None  # None denotes an explicit all-day closure.
+    weekdays: frozenset[int] | None = None
 
 
 def _resolve_day(token: str, start: date | None, end: date | None) -> date:
