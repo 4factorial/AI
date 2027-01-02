@@ -197,3 +197,30 @@ def test_inherited_window_does_not_guess_ambiguous_year():
     change = "신청 마감: 2029-03-05 16:00\n3월 4일 11:00~12:00 접수 불가"
     with pytest.raises(Uncertain):
         select(PERIOD, SAT, time(11), [change])
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        "토요일 휴무가 아니지만 신청은 받지 않습니다",
+        "토요일 휴무가 아니지만 (14:00~15:00 접수 불가)",
+    ],
+)
+def test_weekday_correction_keeps_lunch_and_other_hours(exception):
+    original = "신청기간: 2028-03-01~2028-03-12 매일 09:00~16:00\n점심시간 12:00~13:00\n평일 10:00~11:00 접수 불가"
+    correction = "신청 마감: 2028-03-12 16:00\n" + exception
+    tue = date(2028, 3, 7)
+    assert not select(original, tue, time(12, 30), [correction])
+    assert not select(original, tue, time(10, 30), [correction])
+    assert select(original, tue, time(13), [correction]).ids == (71, 72)
+    assert not select(original, SAT, time(14, 30), [correction])
+    assert not select(original, SAT, time(12, 30), [correction])
+
+
+def test_named_break_revision_only_replaces_specified_days():
+    old = availability("점심시간 12:00~13:00\n휴게시간 15:00~15:30")
+    updated = old.revised(availability("토요일 점심시간 13:00~14:00"))
+    assert updated.allows(THU, time(12, 30)) is False
+    assert updated.allows(SAT, time(12, 30)) is True
+    assert updated.allows(SAT, time(13, 30)) is False
+    assert updated.allows(SAT, time(15, 10)) is False

@@ -326,3 +326,44 @@ def test_next_negated_predicate_is_independent():
     body = PERIOD + "\n3월 4일 휴무가 아니며 신청 금지도 아닙니다. 3월 5일 휴무"
     assert listed(body, SAT)
     assert not listed(body, SUN)
+
+
+@pytest.mark.parametrize("first", ["휴무는 아니지만 ", ""])
+@pytest.mark.parametrize(
+    "ranges",
+    [
+        "(10:00~12:00 접수 불가), 14:00~15:00 신청 금지",
+        "(10:00~12:00 접수 불가) 및 (14:00~15:00 신청 금지)",
+        "[10:00~12:00 접수 불가] / [14:00~15:00 신청 금지]",
+        "【10:00~12:00 접수 불가】 그리고 14:00~15:00 신청 금지",
+    ],
+)
+def test_brackets_between_exceptions_are_not_break_content(first, ranges):
+    note = "2028-03-04 " + first + ranges
+    body = PERIOD + "\n" + note
+    assert listed(body, SAT, 9)
+    assert not listed(body, SAT, 10)
+    assert listed(body, SAT, 12)
+    assert not listed(body, SAT, 14)
+    assert listed(body, SAT, 15)
+    assert listed(body, SUN, 11)
+    assert not listed(PERIOD, SAT, 14, attachment=note)
+    assert status(Evidence.model_construct(body=body), SAT, time(13)) == "open"
+
+
+def test_pending_warning_after_bracketed_ranges_is_preserved():
+    note = "2028-03-04 휴무는 아니지만 (10:00~12:00 접수 불가), 14:00~15:00 신청 금지 (변경 가능)"
+    with pytest.raises(Uncertain):
+        listed(PERIOD, SAT, 9, attachment=note)
+
+
+@pytest.mark.parametrize("scope", ["토요일", "주말", "토·일"])
+def test_date_range_carries_weekday_scope_into_next_ban(scope):
+    body = (
+        PERIOD
+        + f"\n2028-03-01~2028-03-12 {scope} 10:00~11:00 접수 불가, 14:00~15:00 신청 금지"
+    )
+    assert not listed(body, SAT, 10)
+    assert not listed(body, SAT, 14)
+    assert listed(body, SAT, 13)
+    assert listed(body, date(2028, 3, 7), 14)
