@@ -32,7 +32,8 @@ _BAN = re.compile(DENIAL)
 
 # A prefix or suffix can qualify the connected group. Do not propagate
 # markers over a sentence boundary or an unrelated kind of restriction.
-ADDITION = re.compile(r"[(\[【]?추가(?:로|된)?[)\]】]?[:：]?$")
+ADDITION_MARKER = r"[(\[【]?추가(?:로|된)?[)\]】]?[:：]?"
+ADDITION = re.compile(ADDITION_MARKER + "$")
 ADDITION_AFTER = re.compile(
     r"^(?:합니다|됩니다|입니다|습니다|함|음)?[)\]】]?[:：]?[(\[【]?추가"
 )

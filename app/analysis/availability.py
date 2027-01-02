@@ -176,7 +176,7 @@ def _breaks(line: str) -> tuple[str, set[Break]]:
             pauses.update(group)
             group = []
         added = bool(group and group[0].added) or bool(
-            ADDITION.search(line, 0, clause.start())
+            clause["addition"] or ADDITION.search(line, 0, clause.start())
         )
         if ADDITION_AFTER.match(rest):
             group = [replace(item, added=True) for item in group]

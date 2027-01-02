@@ -11,6 +11,7 @@ from app.analysis.restrictions import (
     ACTION,
     ADDITION,
     ADDITION_AFTER,
+    ADDITION_MARKER,
     BREAK_LABEL,
     DENIAL,
     PARTICLE,
@@ -30,7 +31,8 @@ OTHER = re.compile(
 DAY = re.compile(
     r"(?:(?P<year>20\d{2})(?:년|[./-]))?"
     r"(?P<month>\d{1,2})(?:월|[./-])(?P<day>\d{1,2})(?!\d)"
-    r"(?:일|\.(?!\d{4}))?(?:\([월화수목금토일](?:요일)?\))?"
+    # In "03-12 일일 09:00" both syllables belong to the daily label.
+    r"(?:일(?!일[:：]?(?:오전|오후)?\d{1,2}[:시])|\.(?!\d{4}))?(?:\([월화수목금토일](?:요일)?\))?"
 )
 SHORT_DAY = re.compile(r"(?P<day>\d{1,2})일(?:\([월화수목금토일]\))?")
 CLOCK = re.compile(
@@ -299,8 +301,9 @@ BREAK_SCOPE = rf"(?:매일|{DAY_GROUP})(?:에만|만|한정|에는|은|는|에)?
 # Treat local prohibitions as pauses. Match the complete clause before
 # extracting weekday sessions, including when the restriction comes last.
 BREAK_CLAUSE = re.compile(
-    rf"(?:{HOURS_LABEL})?(?:(?P<scope>{BREAK_SCOPE})[:：]?)?(?:{HOURS_LABEL})?(?:"
-    rf"(?:{BREAK_LABEL}|{DENIAL}(?:시간)?)[:：]?[(\[]?(?:(?P<inner>{BREAK_SCOPE})[)\]]?[:：]?)?"
+    rf"(?:{HOURS_LABEL})?(?:(?P<scope>{BREAK_SCOPE})[:：]?"
+    rf"(?P<addition>{ADDITION_MARKER})?)?(?:{HOURS_LABEL})?(?:"
+    rf"(?:{BREAK_LABEL}|{DENIAL}(?:시간대?)?)[:：]?[(\[]?(?:(?P<inner>{BREAK_SCOPE})[)\]]?[:：]?)?"
     rf"(?P<after>{CLOCK_SERIES})|"
     rf"(?P<before>{CLOCK_SERIES})(?:[:：]?{BREAK_LABEL}(?=접수|신청|제외|불가|중단|휴무|[)\],;/]|$)"
     rf"|[)\]]?(?:에는|은|는|에)?[:：/·,;]?[(\[]?{DENIAL}))"
@@ -315,7 +318,7 @@ UNCLEAR_HOURS = re.compile(
     rf"{CLOCK_SPAN}[^,;|/·\d]*?"
     rf"(?:{ACTION}(?:제한|불확실|하지못|안되|불가|중단|금지|미운영|미접수|하지않))"
 )
-BREAK_FIELD = re.compile(rf"^[-•·※▶,;]*(?:및|그리고)?[(\[【]?{BREAK_CLAUSE.pattern}")
+BREAK_FIELD = re.compile(rf"^[-•·※▶,;/|]*(?:및|그리고)?[(\[【]?{BREAK_CLAUSE.pattern}")
 DEADLINE_LABEL = (
     r"(?:신청|접수|모집|지원)?(?:기간|기한|마감(?:일시|일)?)(?:이|은|는|가)?[:：]?"
 )
@@ -404,8 +407,45 @@ def weekday_clock(line: str) -> str | None:
     return value if CLOCK.match(value) else None
 
 
+_CLOSURE_WORD = re.compile(rf"{BREAK_LABEL}|{DENIAL}")
+_OPENING_BREAK = re.compile(
+    rf"(?P<hours>(?:매일|일일|{HOURS_LABEL}|{DAY_GROUP})[:：]?(?P<slots>{CLOCK_SERIES}))"
+    rf"(?P<sep>[,;/·]?)(?={_CLOSURE_WORD.pattern})"
+)
+
+
+def _separate_hours(line: str) -> str:
+    """Keep '매일 09~17 / 휴무 10~11' distinct from repeated suffix bans."""
+
+    def boundary(match: re.Match[str]) -> str:
+        following = BREAK_CLAUSE.match(line, match.end())
+        if not following or not following["after"]:
+            return match[0]
+        # In "주말 10~11 불가 12~13 불가" each clock already has a
+        # suffix. Do not turn the first restriction into opening hours.
+        if not match["sep"] and _CLOSURE_WORD.match(line, following.end("after")):
+            # "매일 09~17 휴무 10~11 접수불가" instead describes one
+            # break inside the daily window. Never infer this for peers.
+            if not DAILY.match(match["hours"]) or not line.startswith(
+                ("휴무", "휴관"), match.end()
+            ):
+                return match[0]
+            try:
+                opening, closing, extra = clock_range(match["slots"], date.min)
+                begin, end, more = clock_range(following["after"], date.min)
+            except ValueError:
+                # The caller still has to check whether this is an event field.
+                return match[0]
+            if extra or more or not opening < begin < end < closing:
+                return match[0]
+        return match["hours"] + "|"
+
+    return _OPENING_BREAK.sub(boundary, line)
+
+
 def schedule_line(raw: str) -> str:
-    return LINE_PREFIX.sub("", compact(unicodedata.normalize("NFKC", raw)))
+    line = LINE_PREFIX.sub("", compact(unicodedata.normalize("NFKC", raw)))
+    return _separate_hours(line)
 
 
 def clock_range(value: str, day: date) -> tuple[time, time, str]:
@@ -498,7 +538,6 @@ _BARE_DAY = re.compile(r"(?<![\d월./-])\d{1,2}일(?:\([월화수목금토일]\)
 _DATE_HEADING = re.compile(
     rf"^(?:유의사항|공지|안내|점검일|일시|접수중단일)?[:：]?{CALENDAR.pattern}[:：]?$"
 )
-_CLOSURE_WORD = re.compile(rf"{BREAK_LABEL}|{DENIAL}")
 _POSITIVE_TIME = re.compile(rf"{CLOCK_SPAN}(?:신청|접수|운영)가능")
 # Refuse malformed clock restrictions locally. A later eligibility or
 # refund paragraph on the same line does not qualify the preceding clock.
@@ -512,7 +551,7 @@ _BAN_LEAD = re.compile(rf"{_BAN_LABEL}(?:시간대|시간)?[:：]?")
 _BAN_PREFIX = re.compile(_BAN_LEAD.pattern + "$")
 _INCOMPLETE_BAN = re.compile(rf"{_BAN_LABEL}시간")
 _BAN_RANGES = re.compile(CLOCK_SERIES)
-_CLOSED_DAYS = re.compile(r"(?:휴무일|휴관일|(?:신청|접수)(?:불가|중단)일)[:：]?$")
+_CLOSED_DAYS = re.compile(rf"(?:휴무|휴관|{_BAN_LABEL})일[:：]?$")
 _WHOLE_DAY = re.compile(r"(?:하루)?종일(?=$|[),.;/·、|(:：])")
 _ALL_DAY = re.compile(rf"(?:종일|전일|하루종일)?{DENIAL}(?!시간)")
 _DATE_SUFFIX = re.compile(
@@ -591,7 +630,7 @@ def _dated_line(line: str) -> tuple[str, list[ClosureRule]]:
             stop = full.end()
         elif ban_label and (full := _WHOLE_DAY.match(line, cursor)):
             # The leading ban supplies the action in "운영 중단: <date> 종일".
-            rules = [ClosureRule(marker[0], None)]
+            rules = [ClosureRule(marker[0], None, kind=restriction_kind(ban_label))]
             stop = full.end()
         elif ban_label:
             clocks = _BAN_RANGES.match(line, cursor)
@@ -601,7 +640,7 @@ def _dated_line(line: str) -> tuple[str, list[ClosureRule]]:
             stop = clocks.end()
         elif heading := _CLOSED_DAYS.search(prefix):
             prefix = prefix[: heading.start()]
-            rules = [ClosureRule(marker[0], None)]
+            rules = [ClosureRule(marker[0], None, kind=restriction_kind(heading[0]))]
             stop = marker.end()
         else:
             tail = line[cursor:]
@@ -989,17 +1028,8 @@ def _daily_range(
     while True:
         rest = tail.lstrip(")]")
         marker = DAILY.match(rest)
-        pause = BREAK_FIELD.match(rest)
-        if pause:
-            # In "매일 09:00~17:00 / 휴무 10:00~11:00" the label
-            # belongs to the second clock even after whitespace removal.
-            following = (
-                BREAK_CLAUSE.match(rest, pause.end("before"))
-                if marker and pause["before"]
-                else None
-            )
-            if not following or not following["after"]:
-                break
+        if BREAK_FIELD.match(rest):
+            break
         if marker:
             value = _hours_value(rest[marker.end() :])
         elif weekday_value := weekday_clock(schedule_line(rest)):
@@ -1048,7 +1078,7 @@ def with_labelled_hours(window: Window, text: str) -> Window:
 def parse_window(
     label: str, value: str, posted: date, *, strict: bool = False
 ) -> Window:
-    raw = PREFIX.sub("", value, count=1)
+    raw = _separate_hours(PREFIX.sub("", value, count=1))
     if not DAY.match(raw):
         return EMPTY
     start, tail = point(raw, posted)
