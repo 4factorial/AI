@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
 from app.analysis.closure_dates import ALTERNATIVE_DATES, CALENDAR, DatedClosure
+from app.analysis.closure_polarity import Polarity, read_polarity
 
 KST = timezone(timedelta(hours=9))
 LABEL = re.compile(
@@ -289,7 +290,11 @@ BREAK_SCOPE = rf"(?:매일|{DAY_GROUP})(?:에만|만|한정|에는|은|는|에)?
 # Treat local prohibitions as pauses. Match the complete clause before
 # extracting weekday sessions, including when the restriction comes last.
 ACTION = r"(?:(?:신청|접수|운영|이용)(?:은|는|이|가|을|를)?)?"
-DENIAL = rf"{ACTION}(?:불가(?:능)?|금지|중단|미운영|미접수|제외|휴무|휴관|하지않|안함|안됨|안됩니다)"
+_REFUSAL = r"(?:받지않|가능하지않|할수없)"
+DENIAL = (
+    rf"(?:{ACTION}(?:불가(?:능)?|금지|중단|미운영|미접수|제외|휴무|휴관|하지않|안함|안됨|안됩니다)"
+    rf"|(?:접수|신청)(?:을|를|이|가|은|는)?{_REFUSAL})"
+)
 BREAK_CLAUSE = re.compile(
     rf"(?:{HOURS_LABEL})?(?:(?P<scope>{BREAK_SCOPE})[:：]?)?(?:{HOURS_LABEL})?(?:"
     rf"(?:{BREAK_LABEL}|{DENIAL}(?:시간)?)[:：]?[(\[]?(?:(?P<inner>{BREAK_SCOPE})[)\]]?[:：]?)?"
@@ -484,7 +489,11 @@ _UNSETTLED = re.compile(
 
 
 def _check_closure_tail(rest: str) -> None:
-    if _UNSETTLED.match(rest) or EXTRA_CLOCK.match(rest):
+    if (
+        _UNSETTLED.match(rest)
+        or EXTRA_CLOCK.match(rest)
+        or re.match(r"^[)\]】,.;:/·、|：]*[(\[【]?(?:아니|아님|아닌|아닙|아닐)", rest)
+    ):
         raise ValueError("unclear dated restriction")
 
 
@@ -572,6 +581,64 @@ def _dated_line(line: str) -> tuple[str, list[DatedClosure]]:
 _SUFFIXED_BREAK = re.compile(rf"(?P<ban>{BREAK_CLAUSE.pattern}){_DATE_SUFFIX.pattern}")
 
 
+# A negated restriction removes only its own qualifier. It does not create
+# new opening hours or override other restrictions in the notice.
+_RESTRICTION = re.compile(
+    rf"(?:{_BAN_LABEL}시간[:：]?{CLOCK_SERIES})|"
+    r"(?:종일|하루종일)?(?:휴무|휴관|미운영|미접수|"
+    rf"(?:신청|접수|운영|이용)(?:이|가|은|는|을|를)?(?:불가(?:능)?|금지|중단|하지않|{_REFUSAL}))"
+)
+_OPENING_LABEL = re.compile(rf"(?:매일|일일|{HOURS_LABEL})[:：]?$")
+_CLOCK_BEFORE = re.compile(rf"(?:{CLOCK_SERIES})(?:에는|은|는|에)?[(\[]?$")
+_SCOPE_BEFORE = re.compile(
+    rf"(?:{CALENDAR.pattern}|{BREAK_SCOPE})(?:에만|에는|만|은|는|에)?[:：T]?[(\[]?$"
+)
+
+
+_EXCEPTION_LINK = re.compile(
+    r"[)\]】,;·:.]*(?:(?:정상)?운영하되|에도|(?:단|다만)[,;:]?)?"
+)
+
+
+def _resolve_negation(line: str) -> str:
+    pieces = []
+    offset = 0
+    for restriction in _RESTRICTION.finditer(line):
+        polarity, length = read_polarity(line[restriction.end() :])
+        if polarity is Polarity.UNCERTAIN:
+            raise ValueError("uncertain closure")
+        if not length:
+            continue
+        before = line[offset : restriction.start()]
+        offset = restriction.end() + length
+        if polarity is Polarity.ASSERTED:
+            pieces.append(before + restriction[0])
+            continue
+        # Keep the date for a separate exception in the same clause, e.g.
+        # "휴무는 아니지만 10:00~12:00 접수 불가".
+        if clock := _CLOCK_BEFORE.search(before):
+            # A parenthetical note following declared opening hours does
+            # not negate the schedule itself.
+            if _OPENING_LABEL.search(before[: clock.start()]):
+                before = before.rstrip("([")
+            else:
+                before = before[: clock.start()]
+        scope = _SCOPE_BEFORE.search(before)
+        if scope and not re.search(rf"{LABEL.pattern}[:：]?$", before[: scope.start()]):
+            after = _EXCEPTION_LINK.match(line, offset).end()
+            if BREAK_CLAUSE.match(line, after):
+                offset = after
+                if before[-1].isdigit() and line[after].isdigit():
+                    before += "T"
+            else:
+                before = before[: scope.start()]
+        pieces.append(before)
+    if not pieces:
+        return line
+    pieces.append(line[offset:])
+    return "".join(pieces)
+
+
 def _separate_closures(source: str) -> tuple[str, list[DatedClosure]]:
     if not _CLOSURE_WORD.search(compact(source)):
         return source, []
@@ -579,6 +646,7 @@ def _separate_closures(source: str) -> tuple[str, list[DatedClosure]]:
     closures = []
     heading = None
     unrelated = False
+    modified = False
     fields = (
         part
         for raw in source.splitlines()
@@ -625,6 +693,12 @@ def _separate_closures(source: str) -> tuple[str, list[DatedClosure]]:
             and ("시간" in cleaned[-1] or cleaned[-1].endswith((":", "：")))
         ):
             line = cleaned.pop() + line
+        normalized = _resolve_negation(line)
+        if normalized != line:
+            modified = True
+            line = normalized
+            if not line:
+                continue
         date_label = _BAN_LEAD.match(line)
         if _DATE_HEADING.fullmatch(line[date_label.end() if date_label else 0 :]):
             heading = line.rstrip(":：")
@@ -655,7 +729,7 @@ def _separate_closures(source: str) -> tuple[str, list[DatedClosure]]:
             heading = None
         cleaned.append(remaining.strip(" ,;/·") if found else line)
         closures.extend(found)
-    return ("\n".join(cleaned) if closures else source), closures
+    return ("\n".join(cleaned) if modified or closures else source), closures
 
 
 def weekly_schedule(*sources: str) -> tuple[tuple[str, ...], Week, list[DatedClosure]]:
